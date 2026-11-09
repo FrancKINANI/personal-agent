@@ -1,0 +1,14 @@
+{
+  "command_version": "1.0",
+  "command_id": "cmd-task-ready-0001",
+  "request_id": "req-task-ready-0001",
+  "principal_id": "owner-0001",
+  "operation": "task.ready",
+  "workflow_id": "wf-0001",
+  "expected_revision": 8,
+  "input": {
+    "task_id": "task-0001"
+  },
+  "source_refs": [],
+  "trace_id": "trace-task-ready-0001"
+}

@@ -1,0 +1,12 @@
+{
+  "command_version": "1.0",
+  "command_id": "cmd-0018",
+  "request_id": "req-0001",
+  "principal_id": "owner-0001",
+  "operation": "project.archive",
+  "workflow_id": "wf-0001",
+  "expected_revision": 10,
+  "input": {},
+  "source_refs": [],
+  "trace_id": "trace-0001"
+}

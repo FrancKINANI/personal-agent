@@ -1,0 +1,56 @@
+{
+  "$comment": "Canonical allowed state transitions and executable guards. Referenced fact names are defined in SYSTEM_SPEC.md and INTERFACES_AND_PROTOCOL.md.",
+  "version": "1.0",
+  "machines": {
+    "project": {
+      "states": ["draft", "active", "waiting", "blocked", "completed", "cancelled", "archived"],
+      "allowed": [
+        ["draft", "active"], ["draft", "cancelled"],
+        ["active", "waiting"], ["active", "blocked"], ["active", "completed"], ["active", "cancelled"], ["active", "archived"],
+        ["waiting", "active"], ["waiting", "blocked"], ["waiting", "cancelled"],
+        ["blocked", "active"], ["blocked", "cancelled"],
+        ["completed", "archived"], ["cancelled", "archived"]
+      ],
+      "guards": {
+        "active->completed": "completion_criteria_verified"
+      }
+    },
+    "task": {
+      "states": ["proposed", "ready", "in_progress", "waiting", "completed", "cancelled"],
+      "allowed": [
+        ["proposed", "ready"], ["proposed", "cancelled"],
+        ["ready", "in_progress"], ["ready", "waiting"], ["ready", "cancelled"],
+        ["in_progress", "waiting"], ["in_progress", "completed"], ["in_progress", "cancelled"],
+        ["waiting", "ready"], ["waiting", "in_progress"], ["waiting", "cancelled"]
+      ],
+      "guards": {
+        "proposed->ready": "dependencies_satisfied",
+        "ready->in_progress": "dependencies_satisfied",
+        "in_progress->completed": "dependencies_satisfied",
+        "waiting->ready": "dependencies_satisfied",
+        "waiting->in_progress": "dependencies_satisfied"
+      }
+    },
+    "module_activation": {
+      "states": ["proposed", "prepared", "evaluated", "awaiting_approval", "active", "suspended", "rejected", "failed", "retired"],
+      "allowed": [
+        ["proposed", "prepared"], ["proposed", "rejected"], ["proposed", "failed"],
+        ["prepared", "evaluated"], ["prepared", "rejected"], ["prepared", "failed"],
+        ["evaluated", "awaiting_approval"], ["evaluated", "rejected"], ["evaluated", "failed"],
+        ["awaiting_approval", "active"], ["awaiting_approval", "rejected"], ["awaiting_approval", "failed"],
+        ["active", "suspended"], ["active", "retired"],
+        ["suspended", "active"], ["suspended", "retired"]
+      ],
+      "guards": {
+        "awaiting_approval->active": "valid_activation_approval",
+        "suspended->active": {
+          "all": ["revalidation_passed"],
+          "any": [
+            {"not": "material_change"},
+            "valid_reactivation_approval"
+          ]
+        }
+      }
+    }
+  }
+}

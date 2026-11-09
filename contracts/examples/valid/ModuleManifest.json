@@ -1,0 +1,114 @@
+{
+  "manifest_version": "1.0",
+  "module_id": "mod.summarizer",
+  "name": "Project summarizer",
+  "summary": "Produces a faithful summary of a workflow state from its authoritative state.",
+  "module_version": "1.2.0",
+  "protocol_versions": [
+    "1.0"
+  ],
+  "contract_versions": [
+    "1.0"
+  ],
+  "component_types": [
+    "procedure"
+  ],
+  "owner": "owner",
+  "provenance": [
+    {
+      "source": "local repository",
+      "creator": "owner",
+      "created_at": "2026-10-12T10:00:00Z",
+      "license": "private use",
+      "transformations": [
+        "written for this project"
+      ]
+    }
+  ],
+  "artifact_digest": "sha256:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
+  "dependencies": [
+    {
+      "module_id": "mod.workflow-store",
+      "version_range": ">=1.0,<2.0",
+      "relationship": "requires",
+      "on_missing": "block"
+    }
+  ],
+  "operations": [
+    {
+      "operation_id": "summarize",
+      "summary": "Summarize an authorized workflow in read-only mode.",
+      "input_schema": "urn:core-contracts:1#/$defs/ContextItem",
+      "output_schema": "urn:core-contracts:1#/$defs/ModuleResponse",
+      "capabilities_requested": [
+        {
+          "capability_id": "workflow.read",
+          "resource_scope": {
+            "resource_type": "workflow",
+            "resource_ids": []
+          },
+          "purpose": "Read workflow state in order to summarize it",
+          "allowed_data_classes": [
+            "D1",
+            "D2"
+          ],
+          "impact_ceiling": "I1",
+          "limits": {
+            "max_calls": 1,
+            "max_items": 100,
+            "max_input_bytes": 65536,
+            "max_output_bytes": 65536,
+            "max_runtime_ms": 30000
+          },
+          "justification": "Summarizing requires reading project state."
+        }
+      ],
+      "limits": {
+        "max_calls": 1,
+        "max_items": 100,
+        "max_input_bytes": 65536,
+        "max_output_bytes": 65536,
+        "max_runtime_ms": 30000
+      }
+    }
+  ],
+  "data_handling": {
+    "read_classes": [
+      "D1",
+      "D2"
+    ],
+    "produced_classes": [
+      "D2"
+    ],
+    "purposes": [
+      "project tracking"
+    ],
+    "destination_profiles": [],
+    "retention_days": 0
+  },
+  "model_requirements": null,
+  "evaluations": [
+    {
+      "evaluation_id": "eval.summary.v1",
+      "version": "1.0",
+      "commands": [
+        "npm run eval:summary"
+      ],
+      "thresholds": {
+        "fidelity": 0.9,
+        "traceability": 1.0
+      }
+    }
+  ],
+  "failure_modes": [
+    {
+      "code": "model_unavailable",
+      "safe_behavior": "Return uncertain without mutating state.",
+      "suspend_module": false
+    }
+  ],
+  "approval_scope": [
+    "activation"
+  ],
+  "integrity_signature": null
+}

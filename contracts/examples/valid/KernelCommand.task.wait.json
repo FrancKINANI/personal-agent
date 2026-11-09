@@ -1,0 +1,15 @@
+{
+  "command_version": "1.0",
+  "command_id": "cmd-task-wait-0001",
+  "request_id": "req-task-wait-0001",
+  "principal_id": "owner-0001",
+  "operation": "task.wait",
+  "workflow_id": "wf-0001",
+  "expected_revision": 10,
+  "input": {
+    "task_id": "task-0001",
+    "reason": "Awaiting approval."
+  },
+  "source_refs": [],
+  "trace_id": "trace-task-wait-0001"
+}

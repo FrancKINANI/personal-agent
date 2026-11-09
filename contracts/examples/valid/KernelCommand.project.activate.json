@@ -1,0 +1,12 @@
+{
+  "command_version": "1.0",
+  "command_id": "cmd-0004a",
+  "request_id": "req-0001",
+  "principal_id": "owner-0001",
+  "operation": "project.activate",
+  "workflow_id": "wf-0001",
+  "expected_revision": 1,
+  "input": {},
+  "source_refs": [],
+  "trace_id": "trace-0001"
+}

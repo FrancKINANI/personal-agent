@@ -1,0 +1,122 @@
+# Feature Specification: Kernel Walking Skeleton (Project Tracking)
+
+**Feature Branch**: `001-kernel-walking-skeleton`
+
+**Created**: 2026-10-14
+
+**Status**: Draft
+
+**Input**: User description: "A single local vertical slice that proves the kernel architecture: a typed command is validated, authorized, persisted atomically with its event, and read back as authoritative state."
+
+## User Scenarios & Testing *(mandatory)*
+
+### User Story 1 - Create a project through a typed command (Priority: P1)
+
+The owner submits a request to create a project. The system turns it into a typed
+command, validates it against the canonical contract, and persists the project's
+initial state together with its audit event in one durable step. A duplicate
+submission of the same command does not create a second project.
+
+**Why this priority**: It is the smallest end-to-end path that exercises
+validation, the write path, the event/Audit pairing and idempotency. Without it
+nothing else can be trusted.
+
+**Independent Test**: Submit `project.create` once, read the workflow back, and
+confirm exactly one workflow and one event exist; submit the identical command
+again and confirm no new state.
+
+**Acceptance Scenarios**:
+
+1. **Given** an empty store, **When** the owner submits a valid `project.create`, **Then** a `draft` workflow at revision 1 and one matching event are persisted together.
+2. **Given** the command of scenario 1 was applied, **When** the same `command_id` with identical content is submitted again, **Then** the stored result is returned and no second workflow or event is created.
+3. **Given** a `project.create` with an unknown field, **When** it is submitted, **Then** it is refused as a schema violation and nothing is persisted.
+
+---
+
+### User Story 2 - Read authoritative state across sessions (Priority: P1)
+
+After a restart, the owner reads a project back and sees exactly the persisted
+authoritative state, rendered deterministically from storage rather than from any
+cached or model-derived copy.
+
+**Why this priority**: Reading the truth is what makes the write meaningful; it
+proves the state is durable and not held in process memory.
+
+**Independent Test**: Create a workflow in one process, drop it, open a new
+process on the same database, and read the workflow with the same content and
+revision.
+
+**Acceptance Scenarios**:
+
+1. **Given** a persisted workflow, **When** `project.get` is called in a fresh process, **Then** the objective, criteria, status and revision match what was written.
+2. **Given** a request for a workflow that does not exist, **When** `project.get` is called, **Then** a not-found result is returned without leaking whether another owner's data exists.
+
+---
+
+### User Story 3 - Refuse conflicting concurrent writes (Priority: P2)
+
+The owner has two sessions open. Both try to mutate the same workflow from the
+same revision. Exactly one wins; the other is told the revision is stale and no
+silent overwrite happens.
+
+**Why this priority**: Optimistic concurrency and idempotency are separate
+guarantees; this one prevents lost updates and is required before further
+mutations are added.
+
+**Independent Test**: Apply one mutation at revision N, then submit a second
+mutation also expecting revision N, and confirm a conflict with no change and no
+second event.
+
+**Acceptance Scenarios**:
+
+1. **Given** a workflow at revision N, **When** two mutations both expect revision N, **Then** one succeeds at N+1 and the other returns a revision conflict, leaving state and events consistent.
+
+### Edge Cases
+
+- Duplicate delivery of one command must be harmless (idempotent replay).
+- The same `command_id` with different content must be refused as an idempotency conflict.
+- A command whose payload exceeds the declared limits must be refused without partial writes.
+- An interrupted write must leave neither a revision without its event nor the reverse.
+
+## Requirements *(mandatory)*
+
+### Functional Requirements
+
+- **FR-001**: The system MUST accept a typed kernel command and validate it against the canonical JSON Schema before any storage access.
+- **FR-002**: The system MUST enforce that the command target and expected revision come from the command envelope, not from the operation payload.
+- **FR-003**: The system MUST persist a mutation's new state, its revision increment and its audit event in a single atomic transaction.
+- **FR-004**: The system MUST return the stored result for a repeated `command_id` with identical content, without reapplying the mutation.
+- **FR-005**: The system MUST refuse the same `command_id` with different content as an idempotency conflict.
+- **FR-006**: The system MUST refuse a mutation whose expected revision does not match the stored revision, without overwriting.
+- **FR-007**: The system MUST render read results from authoritative storage only.
+- **FR-008**: The system MUST refuse a command that fails schema validation, with a normalized error code, and persist nothing.
+- **FR-009**: The system MUST record, for every mutation, the actor and the operation so the audit trail is attributable.
+- **FR-010**: The system MUST refuse any operation outside the implemented slice rather than approximate it.
+- **FR-011**: The kernel MUST depend on a kernel-defined persistence contract, not on SQLite APIs. The application MUST compose the initial SQLite adapter outside the kernel; this slice MUST NOT claim runtime plugin loading or grant plugins direct database access.
+- **FR-012**: The kernel MUST apply only explicitly supported project transitions allowed by the canonical state matrix; each successful transition MUST update status, revision, event and idempotency record atomically.
+- **FR-013**: `project.list` MUST return only workflows owned by the principal, in deterministic `workflow_id` order, with schema-bounded filters and exclusive keyset pagination.
+
+### Key Entities *(include if feature involves data)*
+
+- **Workflow**: an owner's project; carries title, objective, completion criteria, status, maximum data class, revision and timestamps.
+- **Workflow event**: an append-only, attributed record of a mutation, holding a sequence, type, actor and a minimal payload.
+- **Command log entry**: the idempotency and recovery record keyed by `command_id`, holding a request fingerprint and the resulting revision/event.
+
+## Success Criteria *(mandatory)*
+
+### Measurable Outcomes
+
+- **SC-001**: An owner can create and read back a project within a single run, and the read matches the write exactly.
+- **SC-002**: 100% of duplicate submissions of a command produce no additional state or events.
+- **SC-003**: 100% of concurrent mutations on one revision produce exactly one winner and one explicit conflict.
+- **SC-004**: 100% of the canonical schema's valid examples are accepted and invalid examples rejected by the implementation's validator.
+- **SC-005**: Everything above is reproducible with a single command in CI, with no network and no paid service.
+
+## Assumptions
+
+- The first slice is local, single-owner and single-host; no remote access, modules, models or external effects are in scope.
+- The canonical contract schema and its examples already exist in the repository and are the source of truth.
+- SQLite is the initial local store; PostgreSQL is also available as a replaceable trusted adapter behind the same kernel-owned store contract.
+- Storage adapters are selected at application composition time. Capability-plugin discovery, installation, activation and execution are outside this slice.
+- This slice supports `project.activate`, `project.pause`, `project.resume`, `project.block`, `project.unblock`, `project.complete`, `project.cancel` and `project.archive`. `project.complete` requires evidence for every current criterion and resolves each reference to a retained event or task in the same workflow.
+- `project.list` defaults to 50 rows (maximum 100), optionally filters by status and literal substring in title/objective, and returns `workflows` plus an exclusive `next_cursor`. Both adapters provide ASCII case-insensitive substring matching.

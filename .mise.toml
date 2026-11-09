@@ -1,0 +1,39 @@
+# Tooling and tasks for the personal-agent implementation.
+# Usage: `mise install` to provision tools, `mise run <task>` to run a task.
+
+[tools]
+rust = "1.98.0"   # workspace toolchain, mirrored in CI
+python = "3.14"   # Spec Kit CLI
+uv = "0.13.0"     # installs/updates the Spec Kit CLI (specify-cli)
+
+[tasks.spec-kit]
+description = "Install or refresh the Spec Kit CLI (specify-cli)"
+run = "uv tool install specify-cli --upgrade"
+
+[tasks.spec-kit-check]
+description = "Check that the Spec Kit CLI prerequisites are present"
+run = "specify check"
+
+[tasks."contracts:sync"]
+description = "Copy the canonical contracts from the architecture repository"
+run = "rsync -a --delete ../personal-agent-architecture/docs/specs/schemas/ contracts/"
+
+[tasks."contracts:check"]
+description = "Fail if contracts/ has drifted from the architecture repository"
+run = "diff -ru ../personal-agent-architecture/docs/specs/schemas contracts"
+
+[tasks."repos:status"]
+description = "Summarize both repositories and the contract drift"
+run = "bash scripts/repos-status.sh"
+
+[tasks.build]
+description = "Build the Rust workspace"
+run = "cargo build --workspace"
+
+[tasks.test]
+description = "Run the Rust workspace tests"
+run = "cargo test --workspace"
+
+[tasks.ci]
+description = "Run every check the CI runs (contract drift + tests)"
+depends = ["contracts:check", "test"]

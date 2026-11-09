@@ -1,0 +1,35 @@
+{
+  "$comment": "Every allowed edge has exactly one positive example. Negative examples cover terminal/undeclared edges and every executable guard.",
+  "valid": [
+    {"machine":"project","from":"draft","to":"active"}, {"machine":"project","from":"draft","to":"cancelled"},
+    {"machine":"project","from":"active","to":"waiting"}, {"machine":"project","from":"active","to":"blocked"}, {"machine":"project","from":"active","to":"completed","facts":{"completion_criteria_verified":true}}, {"machine":"project","from":"active","to":"cancelled"}, {"machine":"project","from":"active","to":"archived"},
+    {"machine":"project","from":"waiting","to":"active"}, {"machine":"project","from":"waiting","to":"blocked"}, {"machine":"project","from":"waiting","to":"cancelled"},
+    {"machine":"project","from":"blocked","to":"active"}, {"machine":"project","from":"blocked","to":"cancelled"},
+    {"machine":"project","from":"completed","to":"archived"}, {"machine":"project","from":"cancelled","to":"archived"},
+    {"machine":"task","from":"proposed","to":"ready","facts":{"dependencies_satisfied":true}}, {"machine":"task","from":"proposed","to":"cancelled"},
+    {"machine":"task","from":"ready","to":"in_progress","facts":{"dependencies_satisfied":true}}, {"machine":"task","from":"ready","to":"waiting"}, {"machine":"task","from":"ready","to":"cancelled"},
+    {"machine":"task","from":"in_progress","to":"waiting"}, {"machine":"task","from":"in_progress","to":"completed","facts":{"dependencies_satisfied":true}}, {"machine":"task","from":"in_progress","to":"cancelled"},
+    {"machine":"task","from":"waiting","to":"ready","facts":{"dependencies_satisfied":true}}, {"machine":"task","from":"waiting","to":"in_progress","facts":{"dependencies_satisfied":true}}, {"machine":"task","from":"waiting","to":"cancelled"},
+    {"machine":"module_activation","from":"proposed","to":"prepared"}, {"machine":"module_activation","from":"proposed","to":"rejected"}, {"machine":"module_activation","from":"proposed","to":"failed"},
+    {"machine":"module_activation","from":"prepared","to":"evaluated"}, {"machine":"module_activation","from":"prepared","to":"rejected"}, {"machine":"module_activation","from":"prepared","to":"failed"},
+    {"machine":"module_activation","from":"evaluated","to":"awaiting_approval"}, {"machine":"module_activation","from":"evaluated","to":"rejected"}, {"machine":"module_activation","from":"evaluated","to":"failed"},
+    {"machine":"module_activation","from":"awaiting_approval","to":"active","facts":{"valid_activation_approval":true}}, {"machine":"module_activation","from":"awaiting_approval","to":"rejected"}, {"machine":"module_activation","from":"awaiting_approval","to":"failed"},
+    {"machine":"module_activation","from":"active","to":"suspended"}, {"machine":"module_activation","from":"active","to":"retired"},
+    {"machine":"module_activation","from":"suspended","to":"active","facts":{"revalidation_passed":true,"material_change":true,"valid_reactivation_approval":true}}, {"machine":"module_activation","from":"suspended","to":"retired"}
+  ],
+  "invalid": [
+    {"machine":"project","from":"archived","to":"active"},
+    {"machine":"task","from":"completed","to":"ready"},
+    {"machine":"module_activation","from":"rejected","to":"prepared"},
+    {"machine":"project","from":"draft","to":"unknown"},
+    {"machine":"project","from":"active","to":"completed","facts":{"completion_criteria_verified":false},"reason":"guard"},
+    {"machine":"task","from":"ready","to":"in_progress","facts":{"dependencies_satisfied":false},"reason":"guard"},
+    {"machine":"task","from":"in_progress","to":"completed","facts":{"dependencies_satisfied":false},"reason":"guard"},
+    {"machine":"task","from":"proposed","to":"ready","facts":{"dependencies_satisfied":false},"reason":"guard"},
+    {"machine":"task","from":"waiting","to":"ready","facts":{"dependencies_satisfied":false},"reason":"guard"},
+    {"machine":"task","from":"waiting","to":"in_progress","facts":{"dependencies_satisfied":false},"reason":"guard"},
+    {"machine":"module_activation","from":"awaiting_approval","to":"active","facts":{"valid_activation_approval":false},"reason":"guard"},
+    {"machine":"module_activation","from":"suspended","to":"active","facts":{"revalidation_passed":false,"material_change":false,"valid_reactivation_approval":false},"reason":"guard"},
+    {"machine":"module_activation","from":"suspended","to":"active","facts":{"revalidation_passed":true,"material_change":true,"valid_reactivation_approval":false},"reason":"guard"}
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "event_id": "evt-agent-0001",
+  "workflow_id": "wf-0001",
+  "sequence": 9,
+  "event_type": "task.proposed",
+  "actor_type": "agent",
+  "actor_ref": "agent-project-coordinator@1.0.0",
+  "occurred_at": "2026-10-14T10:00:00Z",
+  "command_id": "cmd-agent-0001",
+  "payload": {
+    "task_id": "task-0001",
+    "proposal_status": "pending_owner_review",
+    "source_refs": ["evt-0002"]
+  },
+  "trace_id": "trace-agent-0001"
+}

@@ -1,0 +1,36 @@
+name: rust
+
+on:
+  push:
+  pull_request:
+
+env:
+  # Read-only token for the private documentation repository. When it is absent
+  # (forks, pull requests from forks, or no secret configured) the drift check
+  # is skipped and the workspace is still built and tested against the vendored
+  # copy in contracts/.
+  ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the documentation repository
+        if: env.ARCH_REPO_TOKEN != ''
+        uses: actions/checkout@v4
+        with:
+          repository: FrancKINANI/personal-agent-architecture
+          path: .docs
+          token: ${{ secrets.ARCH_REPO_TOKEN }}
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Check contract drift
+        if: env.ARCH_REPO_TOKEN != ''
+        run: diff -ru .docs/docs/specs/schemas contracts
+      - name: Build the workspace
+        run: cargo build --workspace --locked
+      - name: Run the workspace tests
+        run: cargo test --workspace --locked

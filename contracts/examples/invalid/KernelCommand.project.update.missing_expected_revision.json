@@ -1,0 +1,16 @@
+{
+  "command_version": "1.0",
+  "command_id": "cmd-0004",
+  "request_id": "req-0001",
+  "principal_id": "owner-0001",
+  "operation": "project.update",
+  "workflow_id": "wf-0001",
+  "expected_revision": null,
+  "input": {
+    "changes": {
+      "objective": "x"
+    }
+  },
+  "source_refs": [],
+  "trace_id": "trace-0001"
+}

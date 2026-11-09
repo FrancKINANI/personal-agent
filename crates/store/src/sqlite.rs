@@ -1,0 +1,1553 @@
+//! SQLite persistence implementing the transaction/recovery protocol:
+//! `BEGIN IMMEDIATE`, guarded writes, state + event + command log in one commit.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use pad_domain::{
+    ActorType, DataClass, Decision, KernelError, MutationOutcome, ProjectStatus, Task,
+    TaskPriority, TaskStatus, Workflow, completed_dependencies, now_rfc3339,
+    validate_task_dependencies,
+};
+use pad_kernel::{
+    CreateRequest, ListRequest, Store, TaskAddRequest, TaskMutation, TaskMutationOutcome,
+    TaskMutationRequest, TransitionRequest, UpdateRequest,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+
+const PRAGMAS: &str = "
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA foreign_keys=ON;
+";
+
+const INITIAL_DDL: &str = "
+CREATE TABLE IF NOT EXISTS workflow (
+    workflow_id         TEXT PRIMARY KEY,
+    owner_id            TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    objective           TEXT NOT NULL,
+    completion_criteria TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    maximum_data_class  TEXT NOT NULL,
+    revision            INTEGER NOT NULL,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task (
+    task_id         TEXT PRIMARY KEY,
+    workflow_id     TEXT NOT NULL REFERENCES workflow(workflow_id),
+    title           TEXT NOT NULL,
+    description     TEXT,
+    status          TEXT NOT NULL,
+    priority        TEXT NOT NULL,
+    dependency_ids  TEXT NOT NULL,
+    due_at          TEXT,
+    source_refs     TEXT NOT NULL,
+    revision        INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_event (
+    event_id    TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    sequence    INTEGER NOT NULL,
+    event_type  TEXT NOT NULL,
+    actor_type  TEXT NOT NULL,
+    actor_ref   TEXT,
+    command_id  TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    UNIQUE (workflow_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS command_log (
+    command_id    TEXT PRIMARY KEY,
+    fingerprint   TEXT NOT NULL,
+    workflow_id   TEXT,
+    base_revision INTEGER,
+    new_revision  INTEGER,
+    event_id      TEXT
+);
+";
+
+/// Ordered, checksummed, forward-only migrations. Never edit an applied entry;
+/// add a new one instead.
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_initial", INITIAL_DDL),
+    (
+        "0002_event_attribution",
+        "ALTER TABLE workflow_event ADD COLUMN trace_id TEXT;
+         ALTER TABLE workflow_event ADD COLUMN proposal_ref TEXT;",
+    ),
+];
+
+fn checksum(sql: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(sql.as_bytes()))
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), KernelError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_meta (
+            version    INTEGER PRIMARY KEY,
+            name       TEXT NOT NULL,
+            checksum   TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
+    )
+    .map_err(storage)?;
+
+    let applied: Vec<(i64, String, String)> = {
+        let mut statement = conn
+            .prepare("SELECT version, name, checksum FROM schema_meta ORDER BY version")
+            .map_err(storage)?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)?
+    };
+
+    for (index, (version, name, stored)) in applied.iter().enumerate() {
+        let expected = MIGRATIONS.get(index).ok_or_else(|| {
+            internal("database schema is newer than this build; restore a verified backup")
+        })?;
+        if *version != index as i64 + 1 || name != expected.0 || stored != &checksum(expected.1) {
+            return Err(internal(
+                "database schema metadata is inconsistent; restore a verified backup",
+            ));
+        }
+    }
+
+    for (index, (name, sql)) in MIGRATIONS.iter().enumerate().skip(applied.len()) {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        tx.execute_batch(sql).map_err(storage)?;
+        tx.execute(
+            "INSERT INTO schema_meta (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
+            params![index as i64 + 1, name, checksum(sql), now_rfc3339()],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn integrity_check(conn: &Connection) -> Result<(), KernelError> {
+    let mut statement = conn.prepare("PRAGMA quick_check").map_err(storage)?;
+    let results: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .map_err(storage)?
+        .collect::<Result<_, _>>()
+        .map_err(storage)?;
+    if results.len() == 1 && results[0] == "ok" {
+        return Ok(());
+    }
+    Err(KernelError::StorageUnavailable(format!(
+        "database integrity check failed: {}",
+        results.join("; ")
+    )))
+}
+
+fn storage(e: rusqlite::Error) -> KernelError {
+    KernelError::StorageUnavailable(e.to_string())
+}
+
+fn internal(msg: impl Into<String>) -> KernelError {
+    KernelError::Internal(msg.into())
+}
+
+fn status_wire(s: ProjectStatus) -> &'static str {
+    match s {
+        ProjectStatus::Draft => "draft",
+        ProjectStatus::Active => "active",
+        ProjectStatus::Waiting => "waiting",
+        ProjectStatus::Blocked => "blocked",
+        ProjectStatus::Completed => "completed",
+        ProjectStatus::Cancelled => "cancelled",
+        ProjectStatus::Archived => "archived",
+    }
+}
+
+fn status_parse(s: &str) -> Result<ProjectStatus, KernelError> {
+    Ok(match s {
+        "draft" => ProjectStatus::Draft,
+        "active" => ProjectStatus::Active,
+        "waiting" => ProjectStatus::Waiting,
+        "blocked" => ProjectStatus::Blocked,
+        "completed" => ProjectStatus::Completed,
+        "cancelled" => ProjectStatus::Cancelled,
+        "archived" => ProjectStatus::Archived,
+        other => {
+            return Err(internal(format!(
+                "unknown project status in store: {other}"
+            )));
+        }
+    })
+}
+
+fn class_wire(c: DataClass) -> &'static str {
+    match c {
+        DataClass::D0 => "D0",
+        DataClass::D1 => "D1",
+        DataClass::D2 => "D2",
+        DataClass::D3 => "D3",
+        DataClass::Unknown => "unknown",
+    }
+}
+
+fn class_parse(s: &str) -> Result<DataClass, KernelError> {
+    Ok(match s {
+        "D0" => DataClass::D0,
+        "D1" => DataClass::D1,
+        "D2" => DataClass::D2,
+        "D3" => DataClass::D3,
+        "unknown" => DataClass::Unknown,
+        other => return Err(internal(format!("unknown data class in store: {other}"))),
+    })
+}
+
+fn task_status_parse(s: &str) -> Result<TaskStatus, KernelError> {
+    Ok(match s {
+        "proposed" => TaskStatus::Proposed,
+        "ready" => TaskStatus::Ready,
+        "in_progress" => TaskStatus::InProgress,
+        "waiting" => TaskStatus::Waiting,
+        "completed" => TaskStatus::Completed,
+        "cancelled" => TaskStatus::Cancelled,
+        other => return Err(internal(format!("unknown task status in store: {other}"))),
+    })
+}
+
+fn task_priority_parse(s: &str) -> Result<TaskPriority, KernelError> {
+    Ok(match s {
+        "low" => TaskPriority::Low,
+        "normal" => TaskPriority::Normal,
+        "high" => TaskPriority::High,
+        "urgent" => TaskPriority::Urgent,
+        other => return Err(internal(format!("unknown task priority in store: {other}"))),
+    })
+}
+
+fn task_status_wire(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Proposed => "proposed",
+        TaskStatus::Ready => "ready",
+        TaskStatus::InProgress => "in_progress",
+        TaskStatus::Waiting => "waiting",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Cancelled => "cancelled",
+    }
+}
+
+fn task_priority_wire(priority: TaskPriority) -> &'static str {
+    match priority {
+        TaskPriority::Low => "low",
+        TaskPriority::Normal => "normal",
+        TaskPriority::High => "high",
+        TaskPriority::Urgent => "urgent",
+    }
+}
+
+fn load_tasks(conn: &Connection, workflow_id: &str) -> Result<Vec<Task>, KernelError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT task_id, title, description, status, priority, dependency_ids, due_at, \
+                    source_refs, revision, created_at, updated_at \
+             FROM task WHERE workflow_id = ?1 ORDER BY task_id",
+        )
+        .map_err(storage)?;
+    let rows = statement
+        .query_map(params![workflow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+            ))
+        })
+        .map_err(storage)?;
+    rows.map(|row| {
+        let (
+            task_id,
+            title,
+            description,
+            status,
+            priority,
+            dependency_ids,
+            due_at,
+            source_refs,
+            revision,
+            created_at,
+            updated_at,
+        ) = row.map_err(storage)?;
+        Ok(Task {
+            task_id,
+            title,
+            description,
+            status: task_status_parse(&status)?,
+            priority: task_priority_parse(&priority)?,
+            dependency_ids: serde_json::from_str(&dependency_ids)
+                .map_err(|e| internal(format!("task dependencies parse: {e}")))?,
+            due_at,
+            source_refs: serde_json::from_str(&source_refs)
+                .map_err(|e| internal(format!("task sources parse: {e}")))?,
+            revision,
+            created_at,
+            updated_at,
+        })
+    })
+    .collect()
+}
+
+fn replay_task_mutation(
+    tx: &Transaction<'_>,
+    command_id: &str,
+    fingerprint: &str,
+) -> Result<Option<TaskMutationOutcome>, KernelError> {
+    let existing = tx
+        .query_row(
+            "SELECT fingerprint, workflow_id, new_revision, event_id \
+             FROM command_log WHERE command_id = ?1",
+            params![command_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((stored_fingerprint, workflow_id, revision, event_id)) = existing else {
+        return Ok(None);
+    };
+    if stored_fingerprint != fingerprint {
+        return Err(KernelError::IdempotencyConflict);
+    }
+    let workflow_id = workflow_id.ok_or_else(|| internal("task command has no workflow id"))?;
+    let event_id = event_id.ok_or_else(|| internal("task command has no event id"))?;
+    let payload: String = tx
+        .query_row(
+            "SELECT payload FROM workflow_event WHERE event_id = ?1 AND workflow_id = ?2",
+            params![event_id, workflow_id],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    let value: serde_json::Value = serde_json::from_str(&payload)
+        .map_err(|e| internal(format!("task event payload is invalid: {e}")))?;
+    let task: Task = serde_json::from_value(
+        value
+            .get("task")
+            .cloned()
+            .ok_or_else(|| internal("task event has no task snapshot"))?,
+    )
+    .map_err(|e| internal(format!("task event snapshot is invalid: {e}")))?;
+    Ok(Some(TaskMutationOutcome {
+        task,
+        workflow_revision: revision
+            .ok_or_else(|| internal("task command has no resulting revision"))?,
+        event_id,
+        replayed: true,
+    }))
+}
+
+fn ensure_task_dependencies(
+    conn: &Connection,
+    workflow_id: &str,
+    task_id: &str,
+    dependency_ids: &[String],
+) -> Result<(), KernelError> {
+    let tasks = load_tasks(conn, workflow_id)?;
+    validate_task_dependencies(&tasks, task_id, dependency_ids)
+}
+
+fn actor_wire(a: ActorType) -> &'static str {
+    match a {
+        ActorType::Owner => "owner",
+        ActorType::Kernel => "kernel",
+        ActorType::Module => "module",
+        ActorType::Agent => "agent",
+        ActorType::Adapter => "adapter",
+    }
+}
+
+/// A single-writer SQLite store.
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    /// Open (creating if needed) the database, migrate and verify integrity.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
+        let mut conn = Connection::open(path).map_err(storage)?;
+        conn.execute_batch(PRAGMAS).map_err(storage)?;
+        migrate(&mut conn)?;
+        integrity_check(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Open an in-memory database (tests).
+    pub fn open_in_memory() -> Result<Self, KernelError> {
+        let mut conn = Connection::open_in_memory().map_err(storage)?;
+        conn.execute_batch(PRAGMAS).map_err(storage)?;
+        migrate(&mut conn)?;
+        integrity_check(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KernelError> {
+        self.conn
+            .lock()
+            .map_err(|_| internal("store mutex poisoned"))
+    }
+
+    /// Number of workflow rows. Used by tests and diagnostics.
+    pub fn count_workflows(&self) -> Result<i64, KernelError> {
+        self.lock()?
+            .query_row("SELECT COUNT(*) FROM workflow", [], |r| r.get(0))
+            .map_err(storage)
+    }
+
+    /// Number of event rows. Used by tests and diagnostics.
+    pub fn count_events(&self) -> Result<i64, KernelError> {
+        self.lock()?
+            .query_row("SELECT COUNT(*) FROM workflow_event", [], |r| r.get(0))
+            .map_err(storage)
+    }
+
+    /// Number of task rows. Used by tests and diagnostics.
+    pub fn count_tasks(&self) -> Result<i64, KernelError> {
+        self.lock()?
+            .query_row("SELECT COUNT(*) FROM task", [], |r| r.get(0))
+            .map_err(storage)
+    }
+}
+
+impl Store for SqliteStore {
+    fn add_task(&self, req: TaskAddRequest) -> Result<TaskMutationOutcome, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT fingerprint, workflow_id, new_revision, event_id \
+                 FROM command_log WHERE command_id = ?1",
+                params![req.command_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+        if let Some((fingerprint, workflow_id, revision, event_id)) = existing {
+            if fingerprint != req.fingerprint {
+                return Err(KernelError::IdempotencyConflict);
+            }
+            let workflow_id = workflow_id.unwrap_or_default();
+            let event_id = event_id.unwrap_or_default();
+            let payload: String = tx
+                .query_row(
+                    "SELECT payload FROM workflow_event WHERE event_id = ?1 AND workflow_id = ?2",
+                    params![event_id, workflow_id],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            let value: serde_json::Value = serde_json::from_str(&payload)
+                .map_err(|e| internal(format!("task event payload is invalid: {e}")))?;
+            let task: Task = serde_json::from_value(
+                value
+                    .get("task")
+                    .cloned()
+                    .ok_or_else(|| internal("task event has no task snapshot"))?,
+            )
+            .map_err(|e| internal(format!("task event snapshot is invalid: {e}")))?;
+            return Ok(TaskMutationOutcome {
+                task,
+                workflow_revision: revision
+                    .ok_or_else(|| internal("task command has no resulting revision"))?,
+                event_id,
+                replayed: true,
+            });
+        }
+
+        let revision = tx
+            .query_row(
+                "SELECT revision FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
+                params![req.workflow_id, req.principal_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(KernelError::NotFound)?;
+        if revision != req.expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        ensure_task_dependencies(
+            &tx,
+            &req.workflow_id,
+            &req.task_id,
+            &req.input.dependency_ids,
+        )?;
+        for source_ref in &req.source_refs {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_event WHERE workflow_id = ?1 AND event_id = ?2)",
+                    params![req.workflow_id, source_ref],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if !exists {
+                return Err(KernelError::DependencyUnavailable(format!(
+                    "source {source_ref} is not retained in this workflow"
+                )));
+            }
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE workflow SET revision = revision + 1, updated_at = ?1 \
+                 WHERE workflow_id = ?2 AND owner_id = ?3 AND revision = ?4",
+                params![
+                    req.now,
+                    req.workflow_id,
+                    req.principal_id,
+                    req.expected_revision
+                ],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(KernelError::RevisionConflict);
+        }
+        let workflow_revision = revision + 1;
+        let task = Task {
+            task_id: req.task_id.clone(),
+            title: req.input.title.clone(),
+            description: req.input.description.clone(),
+            status: TaskStatus::Proposed,
+            priority: req.input.priority,
+            dependency_ids: req.input.dependency_ids.clone(),
+            due_at: req.input.due_at.clone(),
+            source_refs: req.source_refs.clone(),
+            revision: 1,
+            created_at: req.now.clone(),
+            updated_at: req.now.clone(),
+        };
+        let dependencies = serde_json::to_string(&task.dependency_ids)
+            .map_err(|e| internal(format!("task dependencies serialize: {e}")))?;
+        let source_refs = serde_json::to_string(&task.source_refs)
+            .map_err(|e| internal(format!("task sources serialize: {e}")))?;
+        let status = serde_json::to_value(task.status)
+            .map_err(|e| internal(format!("task status serialize: {e}")))?
+            .as_str()
+            .ok_or_else(|| internal("task status did not serialize as text"))?
+            .to_string();
+        let priority = match task.priority {
+            TaskPriority::Low => "low",
+            TaskPriority::Normal => "normal",
+            TaskPriority::High => "high",
+            TaskPriority::Urgent => "urgent",
+        };
+        tx.execute(
+            "INSERT INTO task \
+             (task_id, workflow_id, title, description, status, priority, dependency_ids, \
+              due_at, source_refs, revision, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+            params![
+                task.task_id,
+                req.workflow_id,
+                task.title,
+                task.description,
+                status,
+                priority,
+                dependencies,
+                task.due_at,
+                source_refs,
+                req.now,
+            ],
+        )
+        .map_err(storage)?;
+
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_event \
+                 WHERE workflow_id = ?1",
+                params![req.workflow_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        let payload = serde_json::json!({
+            "task": task,
+            "workflow_revision": workflow_revision,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO workflow_event \
+             (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+              command_id, occurred_at, payload, trace_id, proposal_ref) \
+             VALUES (?1, ?2, ?3, 'task.proposed', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                req.event_id,
+                req.workflow_id,
+                sequence,
+                actor_wire(req.actor_type),
+                req.actor_ref,
+                req.command_id,
+                req.now,
+                payload,
+                req.attribution.trace_id,
+                req.attribution.proposal_ref,
+            ],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                req.command_id,
+                req.fingerprint,
+                req.workflow_id,
+                req.expected_revision,
+                workflow_revision,
+                req.event_id,
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(TaskMutationOutcome {
+            task,
+            workflow_revision,
+            event_id: req.event_id,
+            replayed: false,
+        })
+    }
+
+    fn mutate_task(&self, req: TaskMutationRequest) -> Result<TaskMutationOutcome, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        if let Some(outcome) = replay_task_mutation(&tx, &req.command_id, &req.fingerprint)? {
+            return Ok(outcome);
+        }
+
+        let workflow_revision = tx
+            .query_row(
+                "SELECT revision FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
+                params![req.workflow_id, req.principal_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(KernelError::NotFound)?;
+        if workflow_revision != req.expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+        let tasks = load_tasks(&tx, &req.workflow_id)?;
+        let mut task = tasks
+            .iter()
+            .find(|task| task.task_id == req.task_id)
+            .cloned()
+            .ok_or(KernelError::NotFound)?;
+
+        let (event_type, event_details) = match req.mutation {
+            TaskMutation::Update(changes) => {
+                if let Some(dependencies) = &changes.dependency_ids {
+                    if task.status != TaskStatus::Proposed {
+                        return Err(KernelError::Forbidden(
+                            "task dependencies can only be changed while proposed".into(),
+                        ));
+                    }
+                    validate_task_dependencies(&tasks, &req.task_id, dependencies)?;
+                }
+                let changed_fields: Vec<&str> = [
+                    changes.title.as_ref().map(|_| "title"),
+                    changes.description.as_ref().map(|_| "description"),
+                    changes.priority.as_ref().map(|_| "priority"),
+                    changes.dependency_ids.as_ref().map(|_| "dependency_ids"),
+                    changes.due_at.as_ref().map(|_| "due_at"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if let Some(title) = changes.title {
+                    task.title = title;
+                }
+                if let Some(description) = changes.description {
+                    task.description = Some(description);
+                }
+                if let Some(priority) = changes.priority {
+                    task.priority = priority;
+                }
+                if let Some(dependency_ids) = changes.dependency_ids {
+                    task.dependency_ids = dependency_ids;
+                }
+                if let Some(due_at) = changes.due_at {
+                    task.due_at = Some(due_at);
+                }
+                (
+                    "task.updated".to_string(),
+                    serde_json::json!({ "changed_fields": changed_fields }),
+                )
+            }
+            TaskMutation::Transition {
+                operation,
+                event_type,
+                target_status,
+                allowed_from,
+                require_completed_dependencies,
+                reason,
+                completion_note,
+            } => {
+                if !allowed_from.contains(&task.status) {
+                    return Err(KernelError::Forbidden(format!(
+                        "{operation} is not allowed from task status {}",
+                        task_status_wire(task.status),
+                    )));
+                }
+                if require_completed_dependencies {
+                    completed_dependencies(&tasks, &task.dependency_ids)?;
+                }
+                let from = task.status;
+                task.status = target_status;
+                (
+                    event_type,
+                    serde_json::json!({
+                        "from": task_status_wire(from),
+                        "to": task_status_wire(target_status),
+                        "reason": reason,
+                        "completion_note": completion_note,
+                    }),
+                )
+            }
+        };
+
+        task.revision += 1;
+        task.updated_at = req.now.clone();
+        let next_workflow_revision = workflow_revision + 1;
+        let dependencies = serde_json::to_string(&task.dependency_ids)
+            .map_err(|e| internal(format!("task dependencies serialize: {e}")))?;
+        let source_refs = serde_json::to_string(&task.source_refs)
+            .map_err(|e| internal(format!("task sources serialize: {e}")))?;
+        let changed = tx
+            .execute(
+                "UPDATE workflow SET revision = revision + 1, updated_at = ?1 \
+                 WHERE workflow_id = ?2 AND owner_id = ?3 AND revision = ?4",
+                params![
+                    req.now,
+                    req.workflow_id,
+                    req.principal_id,
+                    req.expected_revision
+                ],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(KernelError::RevisionConflict);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE task SET title = ?1, description = ?2, status = ?3, priority = ?4, \
+                 dependency_ids = ?5, due_at = ?6, source_refs = ?7, revision = ?8, updated_at = ?9 \
+                 WHERE workflow_id = ?10 AND task_id = ?11 AND revision = ?12",
+                params![
+                    task.title,
+                    task.description,
+                    task_status_wire(task.status),
+                    task_priority_wire(task.priority),
+                    dependencies,
+                    task.due_at,
+                    source_refs,
+                    task.revision,
+                    req.now,
+                    req.workflow_id,
+                    req.task_id,
+                    task.revision - 1,
+                ],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(KernelError::RevisionConflict);
+        }
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_event \
+                 WHERE workflow_id = ?1",
+                params![req.workflow_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        let payload = serde_json::json!({
+            "task": task,
+            "workflow_revision": next_workflow_revision,
+            "details": event_details,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO workflow_event \
+             (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+              command_id, occurred_at, payload, trace_id, proposal_ref) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                req.event_id,
+                req.workflow_id,
+                sequence,
+                event_type,
+                actor_wire(req.actor_type),
+                req.actor_ref,
+                req.command_id,
+                req.now,
+                payload,
+                req.attribution.trace_id,
+                req.attribution.proposal_ref,
+            ],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                req.command_id,
+                req.fingerprint,
+                req.workflow_id,
+                req.expected_revision,
+                next_workflow_revision,
+                req.event_id,
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(TaskMutationOutcome {
+            task,
+            workflow_revision: next_workflow_revision,
+            event_id: req.event_id,
+            replayed: false,
+        })
+    }
+
+    fn create_project(&self, req: CreateRequest) -> Result<MutationOutcome, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+
+        // 1. Idempotency check on the primary key.
+        let existing = tx
+            .query_row(
+                "SELECT fingerprint, workflow_id, new_revision, event_id \
+                 FROM command_log WHERE command_id = ?1",
+                params![req.command_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+
+        if let Some((fingerprint, workflow_id, revision, event_id)) = existing {
+            if fingerprint == req.fingerprint {
+                return Ok(MutationOutcome::Replayed {
+                    workflow_id: workflow_id.unwrap_or_default(),
+                    new_revision: revision.unwrap_or(0),
+                    event_id: event_id.unwrap_or_default(),
+                });
+            }
+            return Err(KernelError::IdempotencyConflict);
+        }
+
+        // 2. Insert the workflow at revision 1.
+        let criteria = serde_json::to_string(&req.completion_criteria)
+            .map_err(|e| internal(format!("criteria serialize: {e}")))?;
+        tx.execute(
+            "INSERT INTO workflow \
+             (workflow_id, owner_id, title, objective, completion_criteria, status, \
+              maximum_data_class, revision, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)",
+            params![
+                req.workflow_id,
+                req.principal_id,
+                req.title,
+                req.objective,
+                criteria,
+                status_wire(ProjectStatus::Draft),
+                class_wire(req.maximum_data_class),
+                req.now,
+            ],
+        )
+        .map_err(storage)?;
+
+        // 3. Insert the matching event, sequence 1.
+        let payload = serde_json::json!({ "status": "draft", "revision": 1 }).to_string();
+        tx.execute(
+            "INSERT INTO workflow_event \
+             (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+              command_id, occurred_at, payload, trace_id, proposal_ref) \
+             VALUES (?1, ?2, 1, 'project.created', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                req.event_id,
+                req.workflow_id,
+                actor_wire(req.actor_type),
+                req.actor_ref,
+                req.command_id,
+                req.now,
+                payload,
+                req.attribution.trace_id,
+                req.attribution.proposal_ref,
+            ],
+        )
+        .map_err(storage)?;
+
+        // 4. Insert the command log entry.
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+             VALUES (?1, ?2, ?3, NULL, 1, ?4)",
+            params![
+                req.command_id,
+                req.fingerprint,
+                req.workflow_id,
+                req.event_id
+            ],
+        )
+        .map_err(storage)?;
+
+        tx.commit().map_err(storage)?;
+
+        Ok(MutationOutcome::Applied {
+            workflow_id: req.workflow_id,
+            new_revision: 1,
+            event_id: req.event_id,
+        })
+    }
+
+    fn update_project(&self, req: UpdateRequest) -> Result<MutationOutcome, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT fingerprint, workflow_id, new_revision, event_id \
+                 FROM command_log WHERE command_id = ?1",
+                params![req.command_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+
+        if let Some((fingerprint, workflow_id, revision, event_id)) = existing {
+            if fingerprint == req.fingerprint {
+                return Ok(MutationOutcome::Replayed {
+                    workflow_id: workflow_id.unwrap_or_default(),
+                    new_revision: revision.unwrap_or(0),
+                    event_id: event_id.unwrap_or_default(),
+                });
+            }
+            return Err(KernelError::IdempotencyConflict);
+        }
+
+        let raw = tx
+            .query_row(
+                "SELECT revision, title, objective, completion_criteria \
+                 FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
+                params![req.workflow_id, req.principal_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(KernelError::NotFound)?;
+
+        let (revision, current_title, current_objective, current_criteria) = raw;
+        if revision != req.expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        let title = req.changes.title.as_deref().unwrap_or(&current_title);
+        let objective = req
+            .changes
+            .objective
+            .as_deref()
+            .unwrap_or(&current_objective);
+        let criteria = match &req.changes.completion_criteria {
+            Some(criteria) => serde_json::to_string(criteria)
+                .map_err(|e| internal(format!("criteria serialize: {e}")))?,
+            None => current_criteria,
+        };
+        let changed_fields: Vec<&str> = [
+            req.changes.title.as_ref().map(|_| "title"),
+            req.changes.objective.as_ref().map(|_| "objective"),
+            req.changes
+                .completion_criteria
+                .as_ref()
+                .map(|_| "completion_criteria"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let changed = tx
+            .execute(
+                "UPDATE workflow \
+                 SET title = ?1, objective = ?2, completion_criteria = ?3, \
+                     revision = revision + 1, updated_at = ?4 \
+                 WHERE workflow_id = ?5 AND owner_id = ?6 AND revision = ?7",
+                params![
+                    title,
+                    objective,
+                    criteria,
+                    req.now,
+                    req.workflow_id,
+                    req.principal_id,
+                    req.expected_revision
+                ],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        let new_revision = revision + 1;
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_event \
+                 WHERE workflow_id = ?1",
+                params![req.workflow_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        let payload = serde_json::json!({
+            "revision": new_revision,
+            "changed_fields": changed_fields,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO workflow_event \
+             (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+              command_id, occurred_at, payload, trace_id, proposal_ref) \
+             VALUES (?1, ?2, ?3, 'project.updated', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                req.event_id,
+                req.workflow_id,
+                sequence,
+                actor_wire(req.actor_type),
+                req.actor_ref,
+                req.command_id,
+                req.now,
+                payload,
+                req.attribution.trace_id,
+                req.attribution.proposal_ref,
+            ],
+        )
+        .map_err(storage)?;
+
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                req.command_id,
+                req.fingerprint,
+                req.workflow_id,
+                req.expected_revision,
+                new_revision,
+                req.event_id
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(MutationOutcome::Applied {
+            workflow_id: req.workflow_id,
+            new_revision,
+            event_id: req.event_id,
+        })
+    }
+
+    fn transition_project(&self, req: TransitionRequest) -> Result<MutationOutcome, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT fingerprint, workflow_id, new_revision, event_id \
+                 FROM command_log WHERE command_id = ?1",
+                params![req.command_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+        if let Some((fingerprint, workflow_id, revision, event_id)) = existing {
+            if fingerprint == req.fingerprint {
+                return Ok(MutationOutcome::Replayed {
+                    workflow_id: workflow_id.unwrap_or_default(),
+                    new_revision: revision.unwrap_or(0),
+                    event_id: event_id.unwrap_or_default(),
+                });
+            }
+            return Err(KernelError::IdempotencyConflict);
+        }
+
+        let (status, revision, criteria) = tx
+            .query_row(
+                "SELECT status, revision, completion_criteria FROM workflow \
+                 WHERE workflow_id = ?1 AND owner_id = ?2",
+                params![req.workflow_id, req.principal_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(KernelError::NotFound)?;
+        let current_status = status_parse(&status)?;
+        if revision != req.expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+        current_status.require_transition_to(req.target_status)?;
+        if !req.allowed_from.contains(&current_status) {
+            return Err(KernelError::Forbidden(format!(
+                "{} is not allowed from project status {}",
+                req.operation,
+                status_wire(current_status),
+            )));
+        }
+        if (req.target_status == ProjectStatus::Completed) != req.completion.is_some() {
+            return Err(KernelError::DependencyUnavailable(
+                "project completion requires criterion evidence".into(),
+            ));
+        }
+        if let Some(completion) = &req.completion {
+            let criteria: Vec<String> = serde_json::from_str(&criteria)
+                .map_err(|e| internal(format!("criteria parse: {e}")))?;
+            completion.validate_criteria(&criteria)?;
+            for evidence in &completion.completion_evidence {
+                for source_ref in &evidence.source_refs {
+                    let exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM workflow_event \
+                             WHERE workflow_id = ?1 AND event_id = ?2) \
+                             OR EXISTS(SELECT 1 FROM task \
+                             WHERE workflow_id = ?1 AND task_id = ?2)",
+                            params![req.workflow_id, source_ref],
+                            |row| row.get(0),
+                        )
+                        .map_err(storage)?;
+                    if !exists {
+                        return Err(KernelError::DependencyUnavailable(format!(
+                            "completion evidence source {source_ref} is not retained in this workflow"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE workflow SET status = ?1, revision = revision + 1, updated_at = ?2 \
+                WHERE workflow_id = ?3 AND owner_id = ?4 AND revision = ?5 AND status = ?6",
+                params![
+                    status_wire(req.target_status),
+                    req.now,
+                    req.workflow_id,
+                    req.principal_id,
+                    req.expected_revision,
+                    status_wire(current_status)
+                ],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        let new_revision = revision + 1;
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_event \
+                 WHERE workflow_id = ?1",
+                params![req.workflow_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        let payload = serde_json::json!({
+            "from": status_wire(current_status),
+            "to": status_wire(req.target_status),
+            "reason": req.reason,
+            "completion": req.completion,
+            "revision": new_revision,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO workflow_event \
+             (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+              command_id, occurred_at, payload, trace_id, proposal_ref) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                req.event_id,
+                req.workflow_id,
+                sequence,
+                req.event_type,
+                actor_wire(req.actor_type),
+                req.actor_ref,
+                req.command_id,
+                req.now,
+                payload,
+                req.attribution.trace_id,
+                req.attribution.proposal_ref,
+            ],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                req.command_id,
+                req.fingerprint,
+                req.workflow_id,
+                req.expected_revision,
+                new_revision,
+                req.event_id
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(MutationOutcome::Applied {
+            workflow_id: req.workflow_id,
+            new_revision,
+            event_id: req.event_id,
+        })
+    }
+
+    fn get_workflow(
+        &self,
+        owner_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<Workflow>, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(storage)?;
+        let raw = tx
+            .query_row(
+                "SELECT workflow_id, owner_id, title, objective, completion_criteria, \
+                        status, maximum_data_class, revision, created_at, updated_at \
+                 FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
+                params![workflow_id, owner_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+
+        let Some((
+            id,
+            owner,
+            title,
+            objective,
+            criteria,
+            status,
+            class,
+            revision,
+            created,
+            updated,
+        )) = raw
+        else {
+            return Ok(None);
+        };
+
+        let completion_criteria: Vec<String> = serde_json::from_str(&criteria)
+            .map_err(|e| internal(format!("criteria parse: {e}")))?;
+        let tasks = load_tasks(&tx, &id)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(Some(Workflow {
+            workflow_id: id,
+            owner_id: owner,
+            title,
+            objective,
+            completion_criteria,
+            status: status_parse(&status)?,
+            maximum_data_class: class_parse(&class)?,
+            revision,
+            created_at: created,
+            updated_at: updated,
+            tasks,
+            decisions: Vec::<Decision>::new(),
+            source_refs: Vec::new(),
+        }))
+    }
+
+    fn list_workflows(
+        &self,
+        req: ListRequest,
+    ) -> Result<(Vec<Workflow>, Option<String>), KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(storage)?;
+        let status = req.status.map(status_wire);
+        let mut statement = tx
+            .prepare(
+                "SELECT workflow_id, owner_id, title, objective, completion_criteria, \
+                        status, maximum_data_class, revision, created_at, updated_at \
+                 FROM workflow \
+                 WHERE owner_id = ?1 \
+                   AND (?2 IS NULL OR status = ?2) \
+                   AND (?3 IS NULL OR instr(lower(title), lower(?3)) > 0 \
+                        OR instr(lower(objective), lower(?3)) > 0) \
+                   AND (?4 IS NULL OR workflow_id > ?4) \
+                 ORDER BY workflow_id \
+                 LIMIT ?5",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(
+                params![
+                    req.principal_id,
+                    status,
+                    req.text_query,
+                    req.cursor,
+                    req.limit + 1
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                    ))
+                },
+            )
+            .map_err(storage)?;
+        let raw: Vec<_> = rows.collect::<Result<_, _>>().map_err(storage)?;
+        drop(statement);
+        let has_more = raw.len() as i64 > req.limit;
+        let workflows = raw
+            .into_iter()
+            .take(req.limit as usize)
+            .map(
+                |(
+                    id,
+                    owner,
+                    title,
+                    objective,
+                    criteria,
+                    status,
+                    class,
+                    revision,
+                    created,
+                    updated,
+                )| {
+                    let completion_criteria = serde_json::from_str(&criteria)
+                        .map_err(|e| internal(format!("criteria parse: {e}")))?;
+                    let tasks = load_tasks(&tx, &id)?;
+                    Ok(Workflow {
+                        workflow_id: id,
+                        owner_id: owner,
+                        title,
+                        objective,
+                        completion_criteria,
+                        status: status_parse(&status)?,
+                        maximum_data_class: class_parse(&class)?,
+                        revision,
+                        created_at: created,
+                        updated_at: updated,
+                        tasks,
+                        decisions: Vec::<Decision>::new(),
+                        source_refs: Vec::new(),
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, KernelError>>()?;
+        let next_cursor = if has_more {
+            workflows
+                .last()
+                .map(|workflow| workflow.workflow_id.clone())
+        } else {
+            None
+        };
+        tx.commit().map_err(storage)?;
+        Ok((workflows, next_cursor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pad_domain::KernelCommand;
+    use pad_kernel::ApplicationService;
+    use serde_json::json;
+
+    use super::SqliteStore;
+
+    #[test]
+    fn lifecycle_commands_follow_the_allowed_path_and_emit_named_events() {
+        let store = Arc::new(SqliteStore::open_in_memory().expect("open store"));
+        let service = ApplicationService::new(Arc::clone(&store));
+        let create: KernelCommand = serde_json::from_value(json!({
+            "command_version": "1.0",
+            "command_id": "cmd-create",
+            "request_id": "req-create",
+            "principal_id": "owner-1",
+            "operation": "project.create",
+            "workflow_id": null,
+            "expected_revision": null,
+            "input": {
+                "title": "Lifecycle test",
+                "objective": "",
+                "completion_criteria": ["Finished"],
+                "maximum_data_class": "D1"
+            },
+            "source_refs": [],
+            "trace_id": "trace-create"
+        }))
+        .expect("valid create command");
+        let created = service.execute(&create).expect("create project");
+        let workflow_id = created.workflow_id.expect("workflow id");
+
+        let transitions = [
+            ("project.activate", json!({}), "active"),
+            ("project.pause", json!({}), "waiting"),
+            ("project.resume", json!({}), "active"),
+            (
+                "project.block",
+                json!({ "reason": "Waiting for input" }),
+                "blocked",
+            ),
+            ("project.unblock", json!({}), "active"),
+            (
+                "project.cancel",
+                json!({ "reason": "No longer needed" }),
+                "cancelled",
+            ),
+            ("project.archive", json!({}), "archived"),
+        ];
+        for (index, (operation, input, _)) in transitions.iter().enumerate() {
+            let command_id = format!("cmd-transition-{index}");
+            let command: KernelCommand = serde_json::from_value(json!({
+                "command_version": "1.0",
+                "command_id": command_id,
+                "request_id": format!("req-{index}"),
+                "principal_id": "owner-1",
+                "operation": operation,
+                "workflow_id": workflow_id,
+                "expected_revision": index as i64 + 1,
+                "input": input,
+                "source_refs": [],
+                "trace_id": format!("trace-{index}")
+            }))
+            .expect("valid transition command");
+            let result = service.execute(&command).expect("transition");
+            assert_eq!(result.new_revision, Some(index as i64 + 2));
+        }
+
+        let events: Vec<String> = {
+            let conn = store.conn.lock().expect("store lock");
+            let mut statement = conn
+                .prepare("SELECT event_type FROM workflow_event ORDER BY sequence")
+                .expect("prepare event query");
+            statement
+                .query_map([], |row| row.get(0))
+                .expect("query events")
+                .collect::<Result<_, _>>()
+                .expect("read events")
+        };
+        assert_eq!(
+            events,
+            [
+                "project.created",
+                "project.activated",
+                "project.paused",
+                "project.resumed",
+                "project.blocked",
+                "project.unblocked",
+                "project.cancelled",
+                "project.archived"
+            ]
+        );
+    }
+}

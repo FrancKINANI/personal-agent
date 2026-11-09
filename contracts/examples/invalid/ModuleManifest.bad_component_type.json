@@ -1,0 +1,33 @@
+{
+  "manifest_version": "1.0",
+  "module_id": "mod.summarizer",
+  "name": "N",
+  "summary": "S",
+  "module_version": "1.0.0",
+  "protocol_versions": [
+    "1.0"
+  ],
+  "contract_versions": [
+    "1.0"
+  ],
+  "component_types": [
+    "agent"
+  ],
+  "owner": "owner",
+  "provenance": [],
+  "artifact_digest": "sha256:ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
+  "dependencies": [],
+  "operations": [],
+  "data_handling": {
+    "read_classes": [],
+    "produced_classes": [],
+    "purposes": [
+      "tracking"
+    ],
+    "destination_profiles": [],
+    "retention_days": 0
+  },
+  "evaluations": [],
+  "failure_modes": [],
+  "approval_scope": []
+}

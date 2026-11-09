@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/kernel",
+    "crates/store",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+pad-domain = { path = "crates/domain" }
+pad-kernel = { path = "crates/kernel" }
+pad-store = { path = "crates/store" }

@@ -1,0 +1,10 @@
+{
+  "event_id": "evt-0002",
+  "workflow_id": "wf-0001",
+  "sequence": 1,
+  "event_type": "project.updated",
+  "actor_type": "user",
+  "occurred_at": "2026-10-12T10:00:00Z",
+  "command_id": "cmd-0001",
+  "payload": {}
+}

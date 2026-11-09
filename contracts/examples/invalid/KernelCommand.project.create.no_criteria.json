@@ -1,0 +1,17 @@
+{
+  "command_version": "1.0",
+  "command_id": "cmd-0001-invalid",
+  "request_id": "req-0001",
+  "principal_id": "owner-0001",
+  "operation": "project.create",
+  "workflow_id": null,
+  "expected_revision": null,
+  "input": {
+    "title": "Accounting migration",
+    "objective": "Migrate before the closing.",
+    "completion_criteria": [],
+    "maximum_data_class": "D2"
+  },
+  "source_refs": [],
+  "trace_id": "trace-0001"
+}

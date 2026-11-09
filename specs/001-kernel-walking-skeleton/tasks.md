@@ -1,0 +1,210 @@
+---
+description: "Task list for the kernel walking skeleton"
+---
+
+# Tasks: Kernel Walking Skeleton (Project Tracking)
+
+**Input**: Design documents from `specs/001-kernel-walking-skeleton/`
+
+**Prerequisites**: plan.md, spec.md, research.md, data-model.md, contracts/
+
+> **Repository note.** This feature was implemented inside the
+> `personal-agent-architecture` repository, which now holds only the design.
+> The workspace, these artifacts and a vendored copy of the contracts live in
+> the `personal-agent` repository. Where a task below names
+> `tools/contract-check`, `docs/specs/schemas/` or a `.mise.toml` task, read it
+> as the documentation repository: the Node checker and the canonical schema
+> stayed there, and the workspace validates against `contracts/`.
+
+**Tests**: Included — SC-004 requires validator agreement with the canonical
+examples, and SC-002/SC-003 require reproducible assertions, so tests are
+explicitly requested.
+
+**Organization**: Tasks are grouped by user story, with the tests for a story
+listed before its implementation tasks. The delivered order was foundation →
+implementation → tests, so the checkboxes record what exists, not a red-green
+sequence.
+
+**Status**: Create, read, list, revision-guarded updates and project/task
+transitions (including evidence-guarded `project.complete`) are implemented in
+the SQLite and PostgreSQL adapters. Other schema operations remain unsupported.
+
+## Format: `[ID] [P?] [Story] Description`
+
+## Phase 1: Setup (Shared Infrastructure)
+
+- [x] T001 Create the Rust workspace and four crates (`Cargo.toml`, `crates/domain`, `crates/kernel`, `crates/store`, `crates/app`)
+- [x] T002 [P] Pin workspace dependencies (serde, serde_json, thiserror, time, uuid, sha2, jsonschema, rusqlite)
+- [x] T003 [P] Add `.mise.toml` tasks (`contract-check`, `build`, `test`, `ci`) and a CI job running `cargo test`
+
+---
+
+## Phase 2: Foundational (Blocking Prerequisites)
+
+- [x] T004 Define domain types in `crates/domain/src/lib.rs` (ids, DataClass, ProjectStatus + allowed transitions, KernelCommand envelope, event, error taxonomy)
+- [x] T005 Define the `Store` trait and normalized `KernelError` codes in `crates/kernel/src/lib.rs`
+- [x] T006 Load and compile the canonical schema in `crates/kernel/src/validation.rs`
+- [x] T007 Open SQLite in `crates/store/src/sqlite.rs` (WAL, `synchronous = FULL`, foreign keys, schema DDL)
+- [x] T008 Create the CLI skeleton in `crates/app/src/main.rs` (parse `--db`, read command JSON, print JSON)
+
+**Checkpoint**: Workspace compiles and the CLI parses a command.
+
+---
+
+## Phase 3: User Story 1 - Create a project (Priority: P1) 🎯 MVP
+
+**Goal**: A valid `project.create` persists a `draft` workflow at revision 1 with
+its event atomically; an identical replay changes nothing.
+
+**Independent Test**: Run `project.create`, assert one workflow and one event;
+run it again, assert `replayed: true` and no new rows.
+
+### Tests for User Story 1
+
+- [x] T009 [P] [US1] Validator-agreement test in `crates/kernel/tests/schema_conformance.rs` over every canonical valid/invalid example
+- [x] T010 [P] [US1] Atomic-create integration test in `crates/store/tests/create.rs` (state + event in one commit; no partial state on error)
+- [x] T011 [P] [US1] Idempotent-replay test in `crates/store/tests/idempotency.rs` (same `command_id`, identical content)
+
+### Implementation for User Story 1
+
+- [x] T012 [US1] Implement `project.create` payload type and fingerprint canonicalization in `crates/domain/src/lib.rs`
+- [x] T013 [US1] Implement command validation in `crates/kernel/src/validation.rs`
+- [x] T014 [US1] Implement `create_project` in `crates/kernel/src/service.rs` (validate → authorize → store → result)
+- [x] T015 [US1] Implement the transactional create in `crates/store/src/sqlite.rs` (`BEGIN IMMEDIATE`, guarded insert, event, command log)
+- [x] T016 [US1] Wire `project.create` through `crates/app/src/main.rs`
+
+**Checkpoint**: User Story 1 is fully functional and independently testable.
+
+---
+
+## Phase 4: User Story 2 - Read authoritative state (Priority: P1)
+
+**Goal**: `project.get` renders persisted state in a fresh process.
+
+**Independent Test**: Create in one process, read in another against the same db.
+
+### Tests for User Story 2
+
+- [x] T017 [P] [US2] Read test (round-trips objective, criteria, status, revision; not-found is safe). **Placed in `crates/store/tests/create.rs`** rather than a separate `get.rs`: the read-back assertions belong with the write that produces the state, and a second file would duplicate the same harness. Cross-process reading is covered by T026.
+
+### Implementation for User Story 2
+
+- [x] T018 [US2] Implement read path in `crates/store/src/sqlite.rs`
+- [x] T019 [US2] Implement `get_project` and state rendering in `crates/kernel/src/service.rs`
+- [x] T020 [US2] Wire `project.get` through `crates/app/src/main.rs`
+
+**Checkpoint**: User Stories 1 and 2 both work independently.
+
+---
+
+## Phase 5: User Story 3 - Refuse conflicting writes (Priority: P2)
+
+**Goal**: Idempotency conflict and revision conflict are distinct, observable
+errors that change nothing.
+
+**Independent Test**: Same `command_id` with different content → idempotency
+conflict; mutation on a stale revision → revision conflict.
+
+### Tests for User Story 3
+
+- [x] T021 [P] [US3] Conflict tests in `crates/store/tests/conflicts.rs` and `crates/store/tests/update.rs`, including stale-revision refusal with no state/event change.
+
+### Implementation for User Story 3
+
+- [x] T022 [US3] Implement idempotency and guarded revision checks in `crates/store/src/sqlite.rs` for `project.create` and `project.update`.
+- [x] T023 [US3] Map store outcomes to normalized error codes in `crates/kernel/src/service.rs`
+
+**Checkpoint**: All user stories independently functional.
+
+## Phase 6: Polish & Cross-Cutting Concerns
+
+- [x] T024 [P] Update `TREE.md`, `README.md` and `.gitignore` for the new workspace. `.gitignore` gained `/target/`; `.pi/` and `.specify/` are committed, not ignored, because they carry the Spec Kit prompts and constitution.
+- [x] T025 [P] Add a CI job that runs `cargo test --workspace` alongside `contract-check` (`.github/workflows/rust.yml`)
+- [x] T026 Run the `quickstart.md` scenarios end to end and record the result
+
+## Phase 7: Revision-guarded project update
+
+- [x] T027 Define `ProjectUpdateInput` and whitelisted field changes in `crates/domain/src/lib.rs`; dispatch `project.update` through the kernel and CLI.
+- [x] T028 Apply changed fields, aggregate revision, audit event and idempotency record atomically in the trusted SQLite adapter.
+- [x] T029 Test partial updates, stale-revision conflicts, idempotent replay and same-command/different-content conflicts.
+
+## Phase 8: Explicit project transitions
+
+- [x] T030 Implement revision-guarded activate, pause, resume, block, unblock, cancel and archive commands using the canonical project-state matrix.
+- [x] T031 Persist transition state, audit event and idempotency receipt atomically; test invalid transitions, required reasons and replay.
+- [x] T032 Implement `project.complete` with exact criterion coverage and same-workflow retained-source resolution in both storage adapters.
+
+## Phase 9: Owner-scoped project listing
+
+- [x] T033 Implement `project.list` with status/text filters, deterministic keyset pagination and owner scoping.
+- [x] T034 Test filtering, pagination and cross-owner isolation.
+
+## Phase 10: Proposed task creation
+
+- [x] T035 Add a task in `proposed` state with revision-guarded workflow updates, same-workflow dependencies, retained event references, and atomic event/idempotency persistence.
+- [x] T036 Test owner scoping, dependency/source validation, aggregate revision conflicts and idempotent replay.
+
+## Phase 11: Task updates and transitions
+
+- [x] T037 Define dedicated task transition commands and reject empty task updates in the canonical schema.
+- [x] T038 Implement task update, task state transitions, dependency guards/cycle checks, atomic revisions, events and idempotent replay.
+- [x] T039 Test allowed/forbidden transitions, blocked dependencies, cycle prevention, owner scope and replay.
+
+## Phase 12: Attribution, migrations and policy alignment
+
+- [x] T040 Enforce origin completeness in the kernel: an omitted origin or an owner origin is valid; a non-owner origin requires `actor_id` + `actor_version`, and an agent origin also requires `proposal_ref`.
+- [x] T041 Persist `trace_id` and `origin.proposal_ref` on `workflow_event` through ordered, checksummed, forward-only migrations (`schema_meta`) in both adapters.
+- [x] T042 Refuse `maximum_data_class` `D3` and `unknown` at `project.create`; move the project transition matrix and task dependency guards into `pad-domain` so both adapters share them.
+- [x] T043 Test attribution persistence, incomplete-origin refusal, legacy-database migration, tampered-checksum refusal, the D3/unknown policy and `extensions` in the fingerprint.
+- [x] T044 Align the implementation docs and tooling pins (edition 2024, Rust 1.98.0, Node 26.7.0, Node checker counts).
+
+---
+
+## Historical verification record
+
+Initial verification record from 2026-10-14 after T024/T025 (before the update,
+transition and list implementations):
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo build --workspace` | success |
+| `cargo test --workspace` | 9 tests passed, 0 failed (11 suites, doc-tests empty) |
+| `npm run check` (`tools/contract-check`) | 28 valid accepted, 49 invalid rejected, 41 allowed / 13 forbidden transitions |
+| `mise run ci` | passed |
+| `mise run spec-kit-check` | Spec Kit CLI ready |
+
+End-to-end `quickstart.md` run, all against a fresh database:
+
+| Step | Observed |
+|---|---|
+| create | `status: completed`, `new_revision: 1`, `replayed: false`, one `event_id` |
+| identical replay | `replayed: true`, same `workflow_id`, same revision, still 1 workflow / 1 event |
+| `project.get` in a fresh process | `state.status: draft`, `revision: 1`, title round-tripped |
+| same `command_id`, changed content | `idempotency_conflict`, exit 1, still 1 workflow / 1 event |
+
+Refusal paths verified through the CLI: unknown `input` field and invalid
+`maximum_data_class` → `schema_violation`; unknown top-level field, malformed
+JSON, unreadable file and a CLI/command operation mismatch → `invalid_envelope`;
+unknown `workflow_id` → `not_found`. All exit 1 and persist nothing.
+
+Current verification after T032 and T037-T044:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 38 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `npm run check` (`tools/contract-check`) | 32 valid accepted, 50 invalid rejected, transition examples passed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `git diff --check` | not applicable — the implementation repository is not under Git |
+
+## Dependencies & Execution Order
+
+- Setup (Phase 1) → Foundational (Phase 2) → User Stories.
+- US1 and US2 are both P1; US2 depends only on the foundation and the same store.
+- US3 hardens the store built for US1.
+
+## Implementation Strategy
+
+MVP = Setup + Foundational + User Story 1. Deliver incrementally, validating each
+checkpoint with `cargo test`.

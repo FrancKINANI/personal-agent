@@ -1,0 +1,168 @@
+# Quickstart: Kernel Walking Skeleton
+
+Runnable scenarios that prove the feature end to end. They assume a Linux host
+with Rust available (`mise install` provisions it).
+
+## Prerequisites
+
+```bash
+cargo build --workspace                       # build the workspace
+```
+
+## 1. Contract validation (Gate SC-004)
+
+```bash
+mise run contracts:check       # copy still matches the canonical contracts
+cargo test -p pad-kernel schema_conformance
+```
+
+Expected: the copy is byte-identical to `docs/specs/schemas/` in
+`personal-agent-architecture`, and the Rust test asserts the validator accepts
+every canonical valid example and rejects every invalid one. The Node reference
+checker stays in the documentation repository; run `mise run contract-check`
+there.
+
+## 2. Create a project (User Story 1)
+
+```bash
+db=$(mktemp -u /tmp/padXXXX).db
+cat > /tmp/cmd.json <<'JSON'
+{
+  "command_version": "1.0",
+  "command_id": "cmd-demo-1",
+  "request_id": "req-demo-1",
+  "principal_id": "owner-0001",
+  "operation": "project.create",
+  "workflow_id": null,
+  "expected_revision": null,
+  "input": {
+    "title": "Accounting migration",
+    "objective": "Migrate before the closing.",
+    "completion_criteria": ["Chart of accounts migrated"],
+    "maximum_data_class": "D2"
+  },
+  "source_refs": [],
+  "trace_id": "trace-demo-1"
+}
+JSON
+cargo run -p pad-app -- project.create --db "$db" --command /tmp/cmd.json
+```
+
+Expected: `status: completed`, `new_revision: 1`, one `event_id`, `replayed: false`.
+
+## 3. Idempotent replay (User Story 1)
+
+Re-run the same command against the same `--db`. Expected: `replayed: true` and
+the same `workflow_id` and `new_revision`; the database still holds exactly one
+workflow and one event.
+
+## 4. Read across a fresh process (User Story 2)
+
+```bash
+cat > /tmp/get.json <<'JSON'
+{
+  "command_version": "1.0",
+  "command_id": "cmd-demo-2",
+  "request_id": "req-demo-2",
+  "principal_id": "owner-0001",
+  "operation": "project.get",
+  "workflow_id": "<workflow_id from step 2>",
+  "expected_revision": null,
+  "input": {},
+  "source_refs": [],
+  "trace_id": "trace-demo-2"
+}
+JSON
+cargo run -p pad-app -- project.get --db "$db" --command /tmp/get.json
+```
+
+Expected: the rendered `state` matches the created project, including `draft`
+status and revision 1.
+
+## 5. List projects
+
+Submit `project.list` with `workflow_id: null`, `expected_revision: null`, and
+`input: { "limit": 10 }`. The response contains an owner-scoped `workflows`
+array ordered by workflow ID and a `next_cursor` when another page is available.
+
+## 6. Update a project (User Story 3)
+
+Create `/tmp/update.json` using the `workflow_id` from step 2:
+
+```json
+{
+  "command_version": "1.0",
+  "command_id": "cmd-demo-3",
+  "request_id": "req-demo-3",
+  "principal_id": "owner-0001",
+  "operation": "project.update",
+  "workflow_id": "<workflow_id from step 2>",
+  "expected_revision": 1,
+  "input": { "changes": { "title": "Accounting migration v2" } },
+  "source_refs": [],
+  "trace_id": "trace-demo-3"
+}
+```
+
+```bash
+cargo run -p pad-app -- project.update --db "$db" --command /tmp/update.json
+```
+
+Expected: `new_revision: 2`; a subsequent `project.get` shows the new title.
+Replaying the identical command returns the same event and revision without
+adding another event.
+
+## 7. Revision and idempotency conflicts (User Story 3)
+
+Change the title in `/tmp/update.json` but keep `command_id: cmd-demo-3`.
+Expected: `idempotency_conflict`, with no state change. To test a stale revision,
+use a new command ID and set `expected_revision` back to `1`; expected:
+`revision_conflict`, with no state or event change.
+
+## 8. Activate, cancel and archive a project
+
+For a draft project, `project.activate` moves it to `active` at revision 2.
+Then `project.pause` moves it to `waiting`, and `project.resume` returns it to
+`active`; both use the latest expected revision and an empty input. To cancel,
+use `project.cancel` with a reason. `project.archive` can then archive the
+cancelled project. Each transition adds exactly one audit event. An invalid
+transition (for example, pausing a draft project) is refused without changing
+state.
+
+## 9. Create and move tasks
+
+Submit `task.add` with the current workflow revision, a title, priority,
+`dependency_ids` and optional description/due date. Provenance references go in
+the envelope's `source_refs`. The command returns the created task in
+`proposed` state; `project.get` includes persisted tasks in the workflow state.
+Dependencies and source references must belong to the same workflow.
+
+Use `task.ready` to move a proposed task to ready, `task.start` to begin it,
+`task.wait` to pause it, then `task.ready` or `task.start` to resume. Use
+`task.complete` from `in_progress` or `task.cancel` from any non-terminal
+state. Each command uses the latest workflow `expected_revision`. Dependencies
+must be completed before a task can become ready/start or complete.
+
+`task.update` changes only title, description, priority, due date or
+dependencies; dependency changes are allowed only while the task is
+`proposed` and reject unknown tasks or cycles. Every successful change
+increments both task and workflow revisions.
+
+## 10. Select PostgreSQL instead of SQLite
+
+The application accepts either storage adapter; each backend owns an
+independent database. Selecting another backend does not copy, migrate or
+synchronize existing records. PostgreSQL creates the same core tables on first
+connection. Extensions are not installed automatically.
+
+```bash
+export DATABASE_URL='postgresql://pad_user:password@localhost/pad'
+cargo run -p pad-app -- project.create --backend postgres --command /tmp/cmd.json
+```
+
+The contract-level adapter test requires a disposable PostgreSQL database:
+
+```bash
+PAD_TEST_POSTGRES_URL="$DATABASE_URL" \
+  cargo test -p pad-store postgres::tests::adapter_runs_the_workflow_and_task_lifecycle -- --ignored
+```

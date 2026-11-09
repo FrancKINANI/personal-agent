@@ -1,0 +1,14 @@
+{
+  "command_version": "1.0",
+  "command_id": "cmd-0015",
+  "request_id": "req-0001",
+  "principal_id": "owner-0001",
+  "operation": "project.delete",
+  "workflow_id": "wf-0001",
+  "expected_revision": 7,
+  "input": {
+    "confirmation_id": "conf-0001"
+  },
+  "source_refs": [],
+  "trace_id": "trace-0001"
+}

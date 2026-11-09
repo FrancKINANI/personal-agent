@@ -1,0 +1,205 @@
+{
+  "$comment": "Expected error for each example in invalid/. `def` is the root branch the example targets: validation runs against that branch alone, so that a rejection for the wrong reason (for instance a document matching no branch at all) cannot pass as a success. `def: null` means only the global rejection is required.",
+  "invalid": {
+    "UserRequest.bad_datetime.json": {
+      "def": "UserRequest",
+      "expect": [{ "instancePath": "/received_at", "keyword": "format" }]
+    },
+    "UserRequest.unknown_property.json": {
+      "def": "UserRequest",
+      "expect": [{ "instancePath": "", "keyword": "additionalProperties" }]
+    },
+    "UserRequest.channel_id_too_long.json": {
+      "def": "UserRequest",
+      "expect": [{ "instancePath": "/channel_id", "keyword": "maxLength" }]
+    },
+    "UserRequest.bad_request_version.json": {
+      "def": "UserRequest",
+      "expect": [{ "instancePath": "/request_version", "keyword": "const" }]
+    },
+    "KernelCommand.unknown_property.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "", "keyword": "additionalProperties" }]
+    },
+    "KernelCommand.bad_version.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/command_version", "keyword": "const" }]
+    },
+    "KernelCommand.bad_operation.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/operation", "keyword": "enum" }]
+    },
+    "KernelCommand.missing_trace_id.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "", "keyword": "required" }]
+    },
+    "KernelCommand.project.create.workflow_id_present.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/workflow_id", "keyword": "type" }]
+    },
+    "KernelCommand.project.create.expected_revision_present.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/expected_revision", "keyword": "type" }]
+    },
+    "KernelCommand.project.list.expected_revision_present.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/expected_revision", "keyword": "type" }]
+    },
+    "KernelCommand.project.get.workflow_id_null.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/workflow_id", "keyword": "type" }]
+    },
+    "KernelCommand.project.update.missing_expected_revision.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/expected_revision", "keyword": "type" }]
+    },
+    "KernelCommand.project.cancel.missing_reason.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input", "keyword": "required" }]
+    },
+    "KernelCommand.project.block.missing_reason.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input", "keyword": "required" }]
+    },
+    "KernelCommand.bad_origin_actor_type.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/origin/actor_type", "keyword": "enum" }]
+    },
+    "KernelCommand.task.cancel.missing_reason.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input", "keyword": "required" }]
+    },
+    "KernelCommand.task.update.empty_changes.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/changes", "keyword": "minProperties" }]
+    },
+    "KernelCommand.project.delete.missing_confirmation_id.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input", "keyword": "required" }]
+    },
+    "KernelCommand.project.complete.missing_evidence.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input", "keyword": "required" }]
+    },
+    "KernelCommand.project.create.input_unknown_property.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input", "keyword": "additionalProperties" }]
+    },
+    "KernelCommand.project.create.bad_data_class.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/maximum_data_class", "keyword": "enum" }]
+    },
+    "KernelCommand.project.create.no_criteria.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/completion_criteria", "keyword": "minItems" }]
+    },
+    "KernelCommand.project.export.bad_format.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/format", "keyword": "enum" }]
+    },
+    "KernelCommand.project.update.empty_changes.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/changes", "keyword": "minProperties" }]
+    },
+    "KernelCommand.project.list.bad_status.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/status", "keyword": "enum" }]
+    },
+    "ModuleInvocation.bad_digest.json": {
+      "def": "ModuleInvocation",
+      "expect": [{ "instancePath": "/module/digest", "keyword": "pattern" }]
+    },
+    "ModuleInvocation.missing_workflow.json": {
+      "def": "ModuleInvocation",
+      "expect": [{ "instancePath": "", "keyword": "required" }]
+    },
+    "ModuleInvocation.bad_context_class.json": {
+      "def": "ModuleInvocation",
+      "expect": [{ "instancePath": "/context/0/class", "keyword": "enum" }]
+    },
+    "ModuleInvocation.bad_deadline.json": {
+      "def": "ModuleInvocation",
+      "expect": [{ "instancePath": "/deadline_at", "keyword": "format" }]
+    },
+    "ModuleResponse.bad_status.json": {
+      "def": "ModuleResponse",
+      "expect": [{ "instancePath": "/status", "keyword": "enum" }]
+    },
+    "ModuleResponse.error_bad_code.json": {
+      "def": "ModuleResponse",
+      "expect": [{ "instancePath": "/errors/0/code", "keyword": "enum" }]
+    },
+    "ModuleResponse.action_bad_impact.json": {
+      "def": "ModuleResponse",
+      "expect": [{ "instancePath": "/proposed_actions/0/impact_level", "keyword": "enum" }]
+    },
+    "ModuleManifest.missing_artifact_digest.json": {
+      "def": "ModuleManifest",
+      "expect": [{ "instancePath": "", "keyword": "required" }]
+    },
+    "ModuleManifest.bad_component_type.json": {
+      "def": "ModuleManifest",
+      "expect": [{ "instancePath": "/component_types/0", "keyword": "enum" }]
+    },
+    "ModuleManifest.purposes_empty.json": {
+      "def": "ModuleManifest",
+      "expect": [{ "instancePath": "/data_handling/purposes", "keyword": "minItems" }]
+    },
+    "ApprovalRequest.bad_fingerprint.json": {
+      "def": "ApprovalRequest",
+      "expect": [{ "instancePath": "/action_fingerprint", "keyword": "pattern" }]
+    },
+    "ApprovalRequest.bad_status.json": {
+      "def": "ApprovalRequest",
+      "expect": [{ "instancePath": "/status", "keyword": "enum" }]
+    },
+    "ApprovalRequest.bad_impact.json": {
+      "def": "ApprovalRequest",
+      "expect": [{ "instancePath": "/impact_level", "keyword": "enum" }]
+    },
+    "WorkflowState.bad_status.json": {
+      "def": "WorkflowState",
+      "expect": [{ "instancePath": "/status", "keyword": "enum" }]
+    },
+    "WorkflowState.negative_revision.json": {
+      "def": "WorkflowState",
+      "expect": [{ "instancePath": "/revision", "keyword": "minimum" }]
+    },
+    "WorkflowState.bad_data_class.json": {
+      "def": "WorkflowState",
+      "expect": [{ "instancePath": "/maximum_data_class", "keyword": "enum" }]
+    },
+    "WorkflowState.task_bad_priority.json": {
+      "def": "WorkflowState",
+      "expect": [{ "instancePath": "/tasks/0/priority", "keyword": "enum" }]
+    },
+    "WorkflowEvent.zero_sequence.json": {
+      "def": "WorkflowEvent",
+      "expect": [{ "instancePath": "/sequence", "keyword": "minimum" }]
+    },
+    "WorkflowEvent.bad_actor_type.json": {
+      "def": "WorkflowEvent",
+      "expect": [{ "instancePath": "/actor_type", "keyword": "enum" }]
+    },
+    "WorkflowEvent.bad_occurred_at.json": {
+      "def": "WorkflowEvent",
+      "expect": [{ "instancePath": "/occurred_at", "keyword": "format" }]
+    },
+    "CommandDecision.bad_status.json": {
+      "def": "CommandDecision",
+      "expect": [{ "instancePath": "/status", "keyword": "enum" }]
+    },
+    "CommandDecision.unknown_property.json": {
+      "def": "CommandDecision",
+      "expect": [{ "instancePath": "", "keyword": "additionalProperties" }]
+    },
+    "CommandDecision.bad_error_code.json": {
+      "def": "CommandDecision",
+      "expect": [{ "instancePath": "/errors/0/code", "keyword": "enum" }]
+    },
+    "NoRootMatch.object.json": {
+      "def": null,
+      "expect": []
+    }
+  }
+}
