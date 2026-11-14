@@ -170,6 +170,12 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T049 Expose workflow events through a new owner-scoped store read and return the rendered document in `CommandResult.export`.
 - [x] T050 Test markdown and JSON content, read-only behavior, owner isolation, agent refusal, unsupported formats and unknown fields.
 
+## Phase 15: Owner-only deletion
+
+- [x] T051 Add the `deletion_tombstone` table through migration `0004_deletion_tombstone`, with no foreign key to the purged workflow.
+- [x] T052 Implement `project.delete`: owner-only, revision-guarded, confirmation token, one-transaction purge of children/events/workflow/earlier journal rows, tombstone and minimal receipt with `event_id = NULL`.
+- [x] T053 Test the purge and tombstone content, receipt replay/conflict, stale revision, foreign owner, agent refusal, wrong confirmation, invalid input and the absence of a business event.
+
 ---
 
 ## Historical verification record
@@ -200,15 +206,15 @@ Refusal paths verified through the CLI: unknown `input` field and invalid
 JSON, unreadable file and a CLI/command operation mismatch → `invalid_envelope`;
 unknown `workflow_id` → `not_found`. All exit 1 and persist nothing.
 
-Current verification after T032 and T037-T050:
+Current verification after T032 and T037-T053:
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 50 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo test --workspace` | 57 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
 | `npm run check` (`tools/contract-check`) | 32 valid accepted, 50 invalid rejected, transition examples passed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `git diff --check` | not applicable — the implementation repository is not under Git |
+| `git diff --check` | clean |
 
 ## Dependencies & Execution Order
 

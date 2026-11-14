@@ -33,7 +33,8 @@ pad-app <operation> --db <path> [--command <file> | -]
   "event_id": "evt-...",
   "replayed": false,
   "state": { "...": "rendered authoritative state, for reads" },
-  "export": { "format": "markdown", "content": "# ..." }
+  "export": { "format": "markdown", "content": "# ..." },
+  "deletion": { "workflow_id": "wf-...", "deleted_at": "...", "final_revision": 7 }
 }
 ```
 
@@ -43,6 +44,9 @@ pad-app <operation> --db <path> [--command <file> | -]
   identifiers, revision and event are returned.
 - `export` is present for `project.export` only. `format` is `markdown` or
   `json`; `content` is the rendered document. The command writes nothing.
+- `deletion` is present for `project.delete` only. It carries the minimal
+  receipt (`workflow_id`, `deleted_at`, `final_revision`); `event_id` is null
+  because no business event survives the purge.
 
 ## Error result
 
@@ -69,3 +73,7 @@ Normalized codes used in this slice: `invalid_envelope`, `schema_violation`,
 - A repeated `command_id` with different content returns `idempotency_conflict`.
 - A mutation whose `expected_revision` does not match returns
   `revision_conflict` and changes nothing.
+- `project.delete` purges the workflow, its tasks, decisions, events and earlier
+  command-log rows in one transaction, then keeps only a content-free tombstone
+  and the deletion receipt. Repeating it with the same content replays the
+  receipt; the tombstone keeps no business text.

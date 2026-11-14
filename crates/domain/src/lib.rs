@@ -262,6 +262,13 @@ pub struct ProjectExportInput {
     pub format: ExportFormat,
 }
 
+/// The `project.delete` payload extracted after validation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDeleteInput {
+    pub confirmation_id: String,
+}
+
 /// Evidence attached to one project completion criterion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

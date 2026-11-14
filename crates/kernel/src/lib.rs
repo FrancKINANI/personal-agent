@@ -10,9 +10,9 @@ pub mod service;
 pub mod validation;
 
 pub use service::{
-    ApplicationService, CommandAttribution, CommandResult, CreateRequest, ExportDocument,
-    ListRequest, RecordDecisionRequest, TaskAddRequest, TaskMutation, TaskMutationRequest,
-    TransitionRequest, UpdateRequest,
+    ApplicationService, CommandAttribution, CommandResult, CreateRequest, DeleteRequest,
+    DeletionReceipt, ExportDocument, ListRequest, RecordDecisionRequest, TaskAddRequest,
+    TaskMutation, TaskMutationRequest, TransitionRequest, UpdateRequest,
 };
 
 pub use pad_domain as domain;
@@ -24,6 +24,15 @@ pub struct TaskMutationOutcome {
     pub task: Task,
     pub workflow_revision: i64,
     pub event_id: String,
+    pub replayed: bool,
+}
+
+/// Outcome of an applied or replayed deletion.
+#[derive(Debug, Clone)]
+pub struct DeletionOutcome {
+    pub workflow_id: String,
+    pub deleted_at: String,
+    pub final_revision: i64,
     pub replayed: bool,
 }
 
@@ -44,6 +53,9 @@ pub trait Store: Send + Sync {
 
     /// Record an owner-confirmed decision on an existing workflow.
     fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError>;
+
+    /// Purge an owner's workflow and return its minimal deletion receipt.
+    fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError>;
 
     /// Add a proposed task to an existing workflow.
     fn add_task(&self, req: TaskAddRequest) -> Result<TaskMutationOutcome, KernelError>;
@@ -93,6 +105,10 @@ impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
 
     fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError> {
         (**self).record_decision(req)
+    }
+
+    fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError> {
+        (**self).delete_workflow(req)
     }
 
     fn add_task(&self, req: TaskAddRequest) -> Result<TaskMutationOutcome, KernelError> {

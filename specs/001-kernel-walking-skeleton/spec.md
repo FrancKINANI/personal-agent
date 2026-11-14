@@ -96,6 +96,7 @@ second event.
 - **FR-012**: The kernel MUST apply only explicitly supported project transitions allowed by the canonical state matrix; each successful transition MUST update status, revision, event and idempotency record atomically.
 - **FR-013**: `project.list` MUST return only workflows owned by the principal, in deterministic `workflow_id` order, with schema-bounded filters and exclusive keyset pagination.
 - **FR-014**: `project.export` MUST render one authorized workflow, including its state, tasks, decisions, versions, classes and events, as `markdown` or `json`; it MUST NOT mutate state, write an event, or read another owner's workflow, and it MUST refuse an agent-originated command.
+- **FR-015**: `project.delete` MUST be an owner-only, revision-guarded purge of one workflow and its tasks, decisions, events and earlier command-log rows, leaving a tombstone without a foreign key and a minimal receipt; it MUST write no business deletion event and MUST retain no business text in the tombstone.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -123,3 +124,4 @@ second event.
 - `project.list` defaults to 50 rows (maximum 100), optionally filters by status and literal substring in title/objective, and returns `workflows` plus an exclusive `next_cursor`. Both adapters provide ASCII case-insensitive substring matching.
 - `decision.record` records an owner-confirmed decision on an existing workflow. The kernel refuses a non-owner origin for this operation because an agent proposal alone is not a decision, and it requires every source reference to resolve to a retained event or task in the same workflow.
 - `project.export` produces a readable, read-only document of one owner's workflow in `markdown` or `json`. It renders state, tasks, decisions, versions, classes and events without secrets; it is not the portable versioned archive, which remains a separate management operation.
+- `project.delete` performs the local purge atomically and keeps a content-free tombstone plus an idempotent receipt. Until an approval mechanism exists, the kernel requires `confirmation_id` to equal the target `workflow_id`, which forces the caller to name the destroyed workflow. The independent off-host deletion ledger, encrypted backups and the 30-day backup purge are outside this local slice and remain gates before real data.

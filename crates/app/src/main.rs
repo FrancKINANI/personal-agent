@@ -205,6 +205,7 @@ fn main() -> ExitCode {
                 "workflows": result.workflows,
                 "next_cursor": result.next_cursor,
                 "export": result.export,
+                "deletion": result.deletion,
             });
             println!("{out}");
             ExitCode::SUCCESS

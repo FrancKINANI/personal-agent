@@ -23,7 +23,7 @@ personal-agent/
 │   │   └── tests/schema_conformance.rs
 │   ├── store/                     (SQLite and PostgreSQL persistence adapters)
 │   │   ├── src/{lib,sqlite,postgres}.rs
-│   │   └── tests/{attribution,common,conflicts,create,decisions,export,idempotency,list,migrations,tasks,transitions,update}
+│   │   └── tests/{attribution,common,conflicts,create,decisions,deletion,export,idempotency,list,migrations,tasks,transitions,update}
 │   └── app/                       (CLI adapter: pad-app)
 ├── contracts/                     (vendored copy of the canonical contracts)
 │   ├── core-contracts.schema.json

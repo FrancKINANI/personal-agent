@@ -2,10 +2,10 @@
 
 use pad_domain::{
     ActorType, COMMAND_VERSION, DataClass, DecisionRecordInput, ExportFormat, KernelCommand,
-    KernelError, MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectExportInput,
-    ProjectListInput, ProjectStatus, ProjectTransitionInput, ProjectUpdateChanges,
-    ProjectUpdateInput, Task, TaskActionInput, TaskAddInput, TaskStatus, TaskTransitionInput,
-    TaskUpdateChanges, TaskUpdateInput, Workflow, new_id, now_rfc3339,
+    KernelError, MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectDeleteInput,
+    ProjectExportInput, ProjectListInput, ProjectStatus, ProjectTransitionInput,
+    ProjectUpdateChanges, ProjectUpdateInput, Task, TaskActionInput, TaskAddInput, TaskStatus,
+    TaskTransitionInput, TaskUpdateChanges, TaskUpdateInput, Workflow, new_id, now_rfc3339,
 };
 
 use crate::export::render;
@@ -88,6 +88,20 @@ pub struct UpdateRequest {
     pub actor_ref: Option<String>,
     pub now: String,
     pub attribution: CommandAttribution,
+}
+
+/// A validated, authorized `project.delete` request handed to the store.
+///
+/// The kernel has already checked the owner origin and the confirmation token;
+/// the store only performs the guarded purge and receipt write.
+#[derive(Debug, Clone)]
+pub struct DeleteRequest {
+    pub command_id: String,
+    pub principal_id: String,
+    pub fingerprint: String,
+    pub workflow_id: String,
+    pub expected_revision: i64,
+    pub now: String,
 }
 
 /// A validated, authorized project transition handed to the store.
@@ -194,6 +208,17 @@ pub struct ExportDocument {
     pub content: String,
 }
 
+/// The minimal receipt returned by `project.delete`.
+///
+/// No business event survives a deletion, so the receipt is the only record a
+/// caller gets. `final_revision` is the revision destroyed by the command.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeletionReceipt {
+    pub workflow_id: String,
+    pub deleted_at: String,
+    pub final_revision: i64,
+}
+
 /// Stable, serializable result of a command.
 #[derive(Debug, Clone)]
 pub struct CommandResult {
@@ -209,6 +234,7 @@ pub struct CommandResult {
     pub workflows: Option<Vec<Workflow>>,
     pub next_cursor: Option<String>,
     pub export: Option<ExportDocument>,
+    pub deletion: Option<DeletionReceipt>,
 }
 
 /// One explicit project transition command and the edges it may take.
@@ -302,6 +328,7 @@ impl<S: Store> ApplicationService<S> {
             "project.list" => self.list_projects(cmd),
             "project.update" => self.update_project(cmd),
             "project.export" => self.export_project(cmd),
+            "project.delete" => self.delete_project(cmd),
             "decision.record" => self.record_decision(cmd),
             "task.add" => self.add_task(cmd),
             "task.update" => self.update_task(cmd),
@@ -336,6 +363,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             export: None,
+            deletion: None,
         }
     }
 
@@ -391,6 +419,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             export: None,
+            deletion: None,
         })
     }
 
@@ -417,6 +446,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             export: None,
+            deletion: None,
         })
     }
 
@@ -464,6 +494,63 @@ impl<S: Store> ApplicationService<S> {
                 format: input.format,
                 content,
             }),
+            deletion: None,
+        })
+    }
+
+    /// Purge one authorized workflow and return its minimal receipt.
+    ///
+    /// Deletion is an explicit owner action. Until an approval mechanism issues
+    /// confirmation tokens, the kernel requires `confirmation_id` to equal the
+    /// target `workflow_id`, so the caller must name the object it destroys.
+    fn delete_project(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
+        let workflow_id = cmd.workflow_id.clone().ok_or_else(|| {
+            KernelError::InvalidEnvelope("project.delete requires workflow_id".into())
+        })?;
+        let expected_revision = cmd.expected_revision.ok_or_else(|| {
+            KernelError::InvalidEnvelope("project.delete requires expected_revision".into())
+        })?;
+        if cmd.actor_type() != ActorType::Owner {
+            return Err(KernelError::Forbidden(
+                "project.delete is an explicit owner action".into(),
+            ));
+        }
+        let input: ProjectDeleteInput = serde_json::from_value(cmd.input.clone())
+            .map_err(|e| KernelError::SchemaViolation(format!("project.delete input: {e}")))?;
+        if input.confirmation_id != workflow_id {
+            return Err(KernelError::Forbidden(
+                "project.delete requires confirmation_id to equal workflow_id in this profile"
+                    .into(),
+            ));
+        }
+
+        let outcome = self.store.delete_workflow(DeleteRequest {
+            command_id: cmd.command_id.clone(),
+            principal_id: cmd.principal_id.clone(),
+            fingerprint: cmd.fingerprint(),
+            workflow_id: workflow_id.clone(),
+            expected_revision,
+            now: now_rfc3339(),
+        })?;
+
+        Ok(CommandResult {
+            status: "completed",
+            command_id: cmd.command_id.clone(),
+            operation: cmd.operation.clone(),
+            workflow_id: Some(outcome.workflow_id.clone()),
+            new_revision: None,
+            event_id: None,
+            replayed: outcome.replayed,
+            state: None,
+            task: None,
+            workflows: None,
+            next_cursor: None,
+            export: None,
+            deletion: Some(DeletionReceipt {
+                workflow_id: outcome.workflow_id,
+                deleted_at: outcome.deleted_at,
+                final_revision: outcome.final_revision,
+            }),
         })
     }
 
@@ -492,6 +579,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: Some(workflows),
             next_cursor,
             export: None,
+            deletion: None,
         })
     }
 
@@ -544,6 +632,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             export: None,
+            deletion: None,
         })
     }
 
@@ -605,6 +694,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             export: None,
+            deletion: None,
         })
     }
 
@@ -647,6 +737,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             export: None,
+            deletion: None,
         })
     }
 
@@ -856,6 +947,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             export: None,
+            deletion: None,
         })
     }
 }

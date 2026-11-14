@@ -111,6 +111,18 @@ tables and lists. Both include the workflow state, tasks, decisions, revision,
 data class and the workflow's events. The export never includes sessions,
 secrets or another workflow, and the read paths stay owner-scoped.
 
+## DeletionTombstone (persisted, no foreign key)
+
+| Field | Type | Rule |
+|---|---|---|
+| `workflow_id` | id | primary key; the opaque identifier of the destroyed workflow |
+| `command_id` | id | unique; the deletion command that produced it |
+| `deleted_at` | timestamp | RFC 3339 UTC |
+| `final_revision` | integer | the revision destroyed by the command |
+
+The tombstone outlives the workflow and keeps no business text, task, decision
+or event. It is the durable trace of a deletion, not a business event.
+
 ## CommandLog (persisted)
 
 | Field | Type | Rule |
@@ -133,6 +145,13 @@ secrets or another workflow, and the read paths stay owner-scoped.
   revision and appends `decision.recorded` atomically. It requires
   `expected_revision`; its `source_refs` must resolve to a retained event or
   task in the same workflow.
+- `project.delete` is owner-only and revision-guarded. It purges tasks,
+  decisions, events, the workflow and its earlier command-log rows in one
+  transaction, then writes the tombstone and the deletion command-log row with
+  `event_id = NULL`. It writes no `project.deleted` event. `confirmation_id`
+  must equal the target `workflow_id` in this slice, pending an approval-issued
+  token. The independent off-host deletion ledger and the backup purge are not
+  part of this local profile.
 - `project.activate`, `project.pause`, `project.resume`, `project.block`,
   `project.unblock`, `project.complete`, `project.cancel` and `project.archive`
   apply only their explicit state transitions and append a matching event in
@@ -157,7 +176,8 @@ Both adapters keep a `schema_meta` table (`version`, `name`, `checksum`,
 `applied_at`) and apply ordered, checksummed, forward-only migrations inside a
 transaction per entry. An existing database without `schema_meta` replays
 `0001_initial` (`CREATE TABLE IF NOT EXISTS`), `0002_event_attribution`
-(adds `trace_id` and `proposal_ref` to `workflow_event`) and `0003_decision`
-(creates the decision table and its workflow index) without losing rows. A
+(adds `trace_id` and `proposal_ref` to `workflow_event`), `0003_decision`
+(creates the decision table and its workflow index) and `0004_deletion_tombstone`
+(creates the content-free deletion tombstone) without losing rows. A
 checksum mismatch, a missing version or a schema newer than the build refuses
 to open.

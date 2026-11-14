@@ -9,8 +9,9 @@ use pad_domain::{
     validate_task_dependencies,
 };
 use pad_kernel::{
-    CreateRequest, ListRequest, RecordDecisionRequest, Store, TaskAddRequest, TaskMutation,
-    TaskMutationOutcome, TaskMutationRequest, TransitionRequest, UpdateRequest,
+    CreateRequest, DeleteRequest, DeletionOutcome, ListRequest, RecordDecisionRequest, Store,
+    TaskAddRequest, TaskMutation, TaskMutationOutcome, TaskMutationRequest, TransitionRequest,
+    UpdateRequest,
 };
 use postgres::types::ToSql;
 use postgres::{Client, GenericClient, NoTls, Row, Transaction};
@@ -93,6 +94,15 @@ const MIGRATIONS: &[(&str, &str)] = &[
         );
         CREATE INDEX IF NOT EXISTS decision_workflow
             ON decision(workflow_id, created_at, decision_id);",
+    ),
+    (
+        "0004_deletion_tombstone",
+        "CREATE TABLE IF NOT EXISTS deletion_tombstone (
+            workflow_id    TEXT PRIMARY KEY,
+            command_id     TEXT NOT NULL UNIQUE,
+            deleted_at     TEXT NOT NULL,
+            final_revision BIGINT NOT NULL
+        );",
     ),
 ];
 
@@ -726,6 +736,118 @@ impl Store for PostgresStore {
             workflow_id: req.workflow_id,
             new_revision,
             event_id: req.event_id,
+        })
+    }
+
+    fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError> {
+        let mut client = self.lock()?;
+        let mut tx = client.transaction().map_err(storage)?;
+        acquire_command_lock(&mut tx, &req.command_id)?;
+
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT fingerprint, workflow_id, new_revision \
+                 FROM command_log WHERE command_id=$1",
+                p![req.command_id],
+            )
+            .map_err(storage)?
+        {
+            let fingerprint: String = row.get(0);
+            if fingerprint != req.fingerprint {
+                return Err(KernelError::IdempotencyConflict);
+            }
+            let workflow_id: Option<String> = row.get(1);
+            let revision: Option<i64> = row.get(2);
+            let tombstone = tx
+                .query_opt(
+                    "SELECT deleted_at FROM deletion_tombstone WHERE workflow_id=$1",
+                    p![workflow_id.as_deref()],
+                )
+                .map_err(storage)?;
+            let Some(tombstone) = tombstone else {
+                return Err(internal(
+                    "deletion receipt missing for a replayed deletion command",
+                ));
+            };
+            tx.commit().map_err(storage)?;
+            return Ok(DeletionOutcome {
+                workflow_id: workflow_id.unwrap_or_default(),
+                deleted_at: tombstone.get(0),
+                final_revision: revision.unwrap_or_default(),
+                replayed: true,
+            });
+        }
+
+        let row = tx
+            .query_opt(
+                "SELECT revision FROM workflow \
+                 WHERE workflow_id=$1 AND owner_id=$2 FOR UPDATE",
+                p![req.workflow_id, req.principal_id],
+            )
+            .map_err(storage)?;
+        let Some(row) = row else {
+            return Err(KernelError::NotFound);
+        };
+        let revision: i64 = row.get(0);
+        if revision != req.expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        tx.execute("DELETE FROM task WHERE workflow_id=$1", p![req.workflow_id])
+            .map_err(storage)?;
+        tx.execute(
+            "DELETE FROM decision WHERE workflow_id=$1",
+            p![req.workflow_id],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "DELETE FROM workflow_event WHERE workflow_id=$1",
+            p![req.workflow_id],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "DELETE FROM command_log WHERE workflow_id=$1 AND command_id<>$2",
+            p![req.workflow_id, req.command_id],
+        )
+        .map_err(storage)?;
+        let changed = tx
+            .execute(
+                "DELETE FROM workflow \
+                 WHERE workflow_id=$1 AND owner_id=$2 AND revision=$3",
+                p![req.workflow_id, req.principal_id, req.expected_revision],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        tx.execute(
+            "INSERT INTO deletion_tombstone \
+             (workflow_id, command_id, deleted_at, final_revision) \
+             VALUES ($1, $2, $3, $4)",
+            p![req.workflow_id, req.command_id, req.now, revision],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+             VALUES ($1, $2, $3, $4, $5, NULL)",
+            p![
+                req.command_id,
+                req.fingerprint,
+                req.workflow_id,
+                req.expected_revision,
+                revision
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(DeletionOutcome {
+            workflow_id: req.workflow_id,
+            deleted_at: req.now,
+            final_revision: revision,
+            replayed: false,
         })
     }
 
