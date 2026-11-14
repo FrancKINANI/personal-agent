@@ -164,6 +164,12 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T046 Implement `decision.record`: owner-only policy, revision-guarded write, `decision.recorded` event with attribution, idempotent replay and source retention.
 - [x] T047 Test persistence and read-back, replay/conflict/stale revision, agent refusal, unresolved sources, unknown payload fields and event trace.
 
+## Phase 14: Read-only workflow export
+
+- [x] T048 Add `project.export` with `markdown`/`json` rendering of state, tasks, decisions, versions, classes and events.
+- [x] T049 Expose workflow events through a new owner-scoped store read and return the rendered document in `CommandResult.export`.
+- [x] T050 Test markdown and JSON content, read-only behavior, owner isolation, agent refusal, unsupported formats and unknown fields.
+
 ---
 
 ## Historical verification record
@@ -194,12 +200,12 @@ Refusal paths verified through the CLI: unknown `input` field and invalid
 JSON, unreadable file and a CLI/command operation mismatch → `invalid_envelope`;
 unknown `workflow_id` → `not_found`. All exit 1 and persist nothing.
 
-Current verification after T032 and T037-T047:
+Current verification after T032 and T037-T050:
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 44 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo test --workspace` | 50 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
 | `npm run check` (`tools/contract-check`) | 32 valid accepted, 50 invalid rejected, transition examples passed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `git diff --check` | not applicable — the implementation repository is not under Git |

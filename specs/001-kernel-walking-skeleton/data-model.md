@@ -102,6 +102,15 @@ command-log row in the same transaction. The kernel accepts only an
 owner-confirmed command: a non-owner origin is refused because an agent
 proposal alone is not a decision.
 
+## Export (read-only, not persisted)
+
+`project.export` renders one authorized workflow without writing any row. The
+`json` format is a versioned document (`export_version`, `exported_at`,
+`workflow`, `events`); the `markdown` format renders the same data as headings,
+tables and lists. Both include the workflow state, tasks, decisions, revision,
+data class and the workflow's events. The export never includes sessions,
+secrets or another workflow, and the read paths stay owner-scoped.
+
 ## CommandLog (persisted)
 
 | Field | Type | Rule |

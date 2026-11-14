@@ -95,6 +95,7 @@ second event.
 - **FR-011**: The kernel MUST depend on a kernel-defined persistence contract, not on SQLite APIs. The application MUST compose the initial SQLite adapter outside the kernel; this slice MUST NOT claim runtime plugin loading or grant plugins direct database access.
 - **FR-012**: The kernel MUST apply only explicitly supported project transitions allowed by the canonical state matrix; each successful transition MUST update status, revision, event and idempotency record atomically.
 - **FR-013**: `project.list` MUST return only workflows owned by the principal, in deterministic `workflow_id` order, with schema-bounded filters and exclusive keyset pagination.
+- **FR-014**: `project.export` MUST render one authorized workflow, including its state, tasks, decisions, versions, classes and events, as `markdown` or `json`; it MUST NOT mutate state, write an event, or read another owner's workflow, and it MUST refuse an agent-originated command.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -121,3 +122,4 @@ second event.
 - This slice supports `project.activate`, `project.pause`, `project.resume`, `project.block`, `project.unblock`, `project.complete`, `project.cancel` and `project.archive`. `project.complete` requires evidence for every current criterion and resolves each reference to a retained event or task in the same workflow.
 - `project.list` defaults to 50 rows (maximum 100), optionally filters by status and literal substring in title/objective, and returns `workflows` plus an exclusive `next_cursor`. Both adapters provide ASCII case-insensitive substring matching.
 - `decision.record` records an owner-confirmed decision on an existing workflow. The kernel refuses a non-owner origin for this operation because an agent proposal alone is not a decision, and it requires every source reference to resolve to a retained event or task in the same workflow.
+- `project.export` produces a readable, read-only document of one owner's workflow in `markdown` or `json`. It renders state, tasks, decisions, versions, classes and events without secrets; it is not the portable versioned archive, which remains a separate management operation.

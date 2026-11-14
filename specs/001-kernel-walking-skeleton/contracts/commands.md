@@ -32,7 +32,8 @@ pad-app <operation> --db <path> [--command <file> | -]
   "new_revision": 1,
   "event_id": "evt-...",
   "replayed": false,
-  "state": { "...": "rendered authoritative state, for reads" }
+  "state": { "...": "rendered authoritative state, for reads" },
+  "export": { "format": "markdown", "content": "# ..." }
 }
 ```
 
@@ -40,6 +41,8 @@ pad-app <operation> --db <path> [--command <file> | -]
   log rather than re-executed.
 - `state` is present for reads (`project.get`); for `project.create` only the
   identifiers, revision and event are returned.
+- `export` is present for `project.export` only. `format` is `markdown` or
+  `json`; `content` is the rendered document. The command writes nothing.
 
 ## Error result
 

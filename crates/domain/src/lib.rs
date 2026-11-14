@@ -54,6 +54,31 @@ pub enum ActorType {
     Adapter,
 }
 
+impl ActorType {
+    /// Canonical wire representation stored in events and decisions.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActorType::Owner => "owner",
+            ActorType::Kernel => "kernel",
+            ActorType::Module => "module",
+            ActorType::Agent => "agent",
+            ActorType::Adapter => "adapter",
+        }
+    }
+
+    /// Parse the wire representation; `None` when the value is unknown.
+    pub fn from_wire(value: &str) -> Option<ActorType> {
+        Some(match value {
+            "owner" => ActorType::Owner,
+            "kernel" => ActorType::Kernel,
+            "module" => ActorType::Module,
+            "agent" => ActorType::Agent,
+            "adapter" => ActorType::Adapter,
+            _ => return None,
+        })
+    }
+}
+
 /// Attribution for a command whose author differs from the owner principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,6 +245,21 @@ pub struct ProjectTransitionInput {
 #[serde(deny_unknown_fields)]
 pub struct DecisionRecordInput {
     pub content: String,
+}
+
+/// Output format of a `project.export` document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+/// The `project.export` payload extracted after validation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectExportInput {
+    pub format: ExportFormat,
 }
 
 /// Evidence attached to one project completion criterion.

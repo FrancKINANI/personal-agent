@@ -5,18 +5,19 @@
 //! principal, and delegates persistence to a [`Store`] it does not trust for
 //! policy.
 
+pub mod export;
 pub mod service;
 pub mod validation;
 
 pub use service::{
-    ApplicationService, CommandAttribution, CommandResult, CreateRequest, ListRequest,
-    RecordDecisionRequest, TaskAddRequest, TaskMutation, TaskMutationRequest, TransitionRequest,
-    UpdateRequest,
+    ApplicationService, CommandAttribution, CommandResult, CreateRequest, ExportDocument,
+    ListRequest, RecordDecisionRequest, TaskAddRequest, TaskMutation, TaskMutationRequest,
+    TransitionRequest, UpdateRequest,
 };
 
 pub use pad_domain as domain;
 
-use pad_domain::{KernelError, MutationOutcome, Task, Workflow};
+use pad_domain::{KernelError, MutationOutcome, Task, Workflow, WorkflowEvent};
 
 #[derive(Debug, Clone)]
 pub struct TaskMutationOutcome {
@@ -62,6 +63,17 @@ pub trait Store: Send + Sync {
         &self,
         req: ListRequest,
     ) -> Result<(Vec<Workflow>, Option<String>), KernelError>;
+
+    /// Read an owner's workflow events in sequence order.
+    ///
+    /// Returns `None` when the workflow does not belong to the owner; the
+    /// distinction with an empty list never leaks whether a foreign workflow
+    /// exists.
+    fn list_events(
+        &self,
+        owner_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<Vec<WorkflowEvent>>, KernelError>;
 }
 
 /// Let a shared handle be used wherever a store is expected, so tests and the
@@ -104,5 +116,13 @@ impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
         req: ListRequest,
     ) -> Result<(Vec<Workflow>, Option<String>), KernelError> {
         (**self).list_workflows(req)
+    }
+
+    fn list_events(
+        &self,
+        owner_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<Vec<WorkflowEvent>>, KernelError> {
+        (**self).list_events(owner_id, workflow_id)
     }
 }

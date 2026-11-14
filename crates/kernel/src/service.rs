@@ -1,13 +1,14 @@
 //! Application services: the kernel's command path.
 
 use pad_domain::{
-    ActorType, COMMAND_VERSION, DataClass, DecisionRecordInput, KernelCommand, KernelError,
-    MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectListInput, ProjectStatus,
-    ProjectTransitionInput, ProjectUpdateChanges, ProjectUpdateInput, Task, TaskActionInput,
-    TaskAddInput, TaskStatus, TaskTransitionInput, TaskUpdateChanges, TaskUpdateInput, Workflow,
-    new_id, now_rfc3339,
+    ActorType, COMMAND_VERSION, DataClass, DecisionRecordInput, ExportFormat, KernelCommand,
+    KernelError, MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectExportInput,
+    ProjectListInput, ProjectStatus, ProjectTransitionInput, ProjectUpdateChanges,
+    ProjectUpdateInput, Task, TaskActionInput, TaskAddInput, TaskStatus, TaskTransitionInput,
+    TaskUpdateChanges, TaskUpdateInput, Workflow, new_id, now_rfc3339,
 };
 
+use crate::export::render;
 use crate::validation;
 use crate::{Store, TaskMutationOutcome};
 
@@ -186,6 +187,13 @@ pub enum TaskMutation {
     },
 }
 
+/// A rendered `project.export` document.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportDocument {
+    pub format: ExportFormat,
+    pub content: String,
+}
+
 /// Stable, serializable result of a command.
 #[derive(Debug, Clone)]
 pub struct CommandResult {
@@ -200,6 +208,7 @@ pub struct CommandResult {
     pub task: Option<Task>,
     pub workflows: Option<Vec<Workflow>>,
     pub next_cursor: Option<String>,
+    pub export: Option<ExportDocument>,
 }
 
 /// One explicit project transition command and the edges it may take.
@@ -292,6 +301,7 @@ impl<S: Store> ApplicationService<S> {
             "project.get" => self.get_project(cmd),
             "project.list" => self.list_projects(cmd),
             "project.update" => self.update_project(cmd),
+            "project.export" => self.export_project(cmd),
             "decision.record" => self.record_decision(cmd),
             "task.add" => self.add_task(cmd),
             "task.update" => self.update_task(cmd),
@@ -325,6 +335,7 @@ impl<S: Store> ApplicationService<S> {
             task: Some(outcome.task),
             workflows: None,
             next_cursor: None,
+            export: None,
         }
     }
 
@@ -379,6 +390,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            export: None,
         })
     }
 
@@ -404,6 +416,54 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            export: None,
+        })
+    }
+
+    /// Export one authorized workflow as a readable, read-only document.
+    ///
+    /// Portability is an explicit owner action: an agent-originated command is
+    /// refused even when it carries the owner's principal, and only the
+    /// caller's own workflow is readable.
+    fn export_project(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
+        let workflow_id = cmd.workflow_id.clone().ok_or_else(|| {
+            KernelError::InvalidEnvelope("project.export requires workflow_id".into())
+        })?;
+        if cmd.actor_type() != ActorType::Owner {
+            return Err(KernelError::Forbidden(
+                "project.export is an explicit owner action".into(),
+            ));
+        }
+        let input: ProjectExportInput = serde_json::from_value(cmd.input.clone())
+            .map_err(|e| KernelError::SchemaViolation(format!("project.export input: {e}")))?;
+
+        let state = self
+            .store
+            .get_workflow(&cmd.principal_id, &workflow_id)?
+            .ok_or(KernelError::NotFound)?;
+        let events = self
+            .store
+            .list_events(&cmd.principal_id, &workflow_id)?
+            .ok_or(KernelError::NotFound)?;
+        let content = render(input.format, &state, &events)?;
+        let revision = state.revision;
+
+        Ok(CommandResult {
+            status: "completed",
+            command_id: cmd.command_id.clone(),
+            operation: cmd.operation.clone(),
+            workflow_id: Some(workflow_id),
+            new_revision: Some(revision),
+            event_id: None,
+            replayed: false,
+            state: None,
+            task: None,
+            workflows: None,
+            next_cursor: None,
+            export: Some(ExportDocument {
+                format: input.format,
+                content,
+            }),
         })
     }
 
@@ -431,6 +491,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: Some(workflows),
             next_cursor,
+            export: None,
         })
     }
 
@@ -482,6 +543,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            export: None,
         })
     }
 
@@ -542,6 +604,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            export: None,
         })
     }
 
@@ -583,6 +646,7 @@ impl<S: Store> ApplicationService<S> {
             task: Some(outcome.task),
             workflows: None,
             next_cursor: None,
+            export: None,
         })
     }
 
@@ -791,6 +855,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            export: None,
         })
     }
 }

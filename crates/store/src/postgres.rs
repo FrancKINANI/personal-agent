@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use pad_domain::{
     ActorType, DataClass, Decision, KernelError, MutationOutcome, ProjectStatus, Task,
-    TaskPriority, TaskStatus, Workflow, completed_dependencies, now_rfc3339,
+    TaskPriority, TaskStatus, Workflow, WorkflowEvent, completed_dependencies, now_rfc3339,
     validate_task_dependencies,
 };
 use pad_kernel::{
@@ -245,16 +245,6 @@ fn task_priority_parse(value: &str) -> Result<TaskPriority, KernelError> {
     }
 }
 
-fn actor_wire(actor: ActorType) -> &'static str {
-    match actor {
-        ActorType::Owner => "owner",
-        ActorType::Kernel => "kernel",
-        ActorType::Module => "module",
-        ActorType::Agent => "agent",
-        ActorType::Adapter => "adapter",
-    }
-}
-
 fn task_from_row(row: &Row) -> Result<Task, KernelError> {
     Ok(Task {
         task_id: row.get(0),
@@ -379,7 +369,7 @@ fn insert_event(tx: &mut Transaction<'_>, event: NewEvent<'_>) -> Result<(), Ker
             event.workflow_id,
             sequence,
             event.event_type,
-            actor_wire(event.actor_type),
+            event.actor_type.as_str(),
             event.actor_ref,
             event.command_id,
             event.occurred_at,
@@ -502,7 +492,7 @@ impl Store for PostgresStore {
             p![
                 req.event_id,
                 req.workflow_id,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.command_id,
                 req.now,
@@ -686,7 +676,7 @@ impl Store for PostgresStore {
                 req.decision_id,
                 req.workflow_id,
                 req.content,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.now,
                 source_refs
@@ -697,7 +687,7 @@ impl Store for PostgresStore {
         let decision = Decision {
             decision_id: req.decision_id.clone(),
             content: req.content.clone(),
-            author_type: actor_wire(req.actor_type).to_string(),
+            author_type: req.actor_type.as_str().to_string(),
             author_ref: req.actor_ref.clone(),
             created_at: req.now.clone(),
             source_refs: req.source_refs.clone(),
@@ -1181,6 +1171,55 @@ impl Store for PostgresStore {
         let workflow = workflow_from_row(row, &mut tx)?;
         tx.commit().map_err(storage)?;
         Ok(Some(workflow))
+    }
+
+    fn list_events(
+        &self,
+        owner_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<Vec<WorkflowEvent>>, KernelError> {
+        let mut client = self.lock()?;
+        let mut tx = client.transaction().map_err(storage)?;
+        let owned: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM workflow \
+                 WHERE workflow_id=$1 AND owner_id=$2)",
+                p![workflow_id, owner_id],
+            )
+            .map_err(storage)?
+            .get(0);
+        if !owned {
+            return Ok(None);
+        }
+        let events = tx
+            .query(
+                "SELECT event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+                        command_id, occurred_at, payload \
+                 FROM workflow_event WHERE workflow_id=$1 ORDER BY sequence",
+                p![workflow_id],
+            )
+            .map_err(storage)?
+            .iter()
+            .map(|row| {
+                let actor_type: String = row.get(4);
+                Ok(WorkflowEvent {
+                    event_id: row.get(0),
+                    workflow_id: row.get(1),
+                    sequence: row.get(2),
+                    event_type: row.get(3),
+                    actor_type: ActorType::from_wire(&actor_type).ok_or_else(|| {
+                        internal(format!("unknown actor type in store: {actor_type}"))
+                    })?,
+                    actor_ref: row.get(5),
+                    command_id: row.get(6),
+                    occurred_at: row.get(7),
+                    payload: serde_json::from_str(&row.get::<_, String>(8))
+                        .map_err(|error| internal(format!("event payload parse: {error}")))?,
+                })
+            })
+            .collect::<Result<Vec<_>, KernelError>>()?;
+        tx.commit().map_err(storage)?;
+        Ok(Some(events))
     }
 
     fn list_workflows(

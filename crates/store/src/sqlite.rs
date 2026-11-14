@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use pad_domain::{
     ActorType, DataClass, Decision, KernelError, MutationOutcome, ProjectStatus, Task,
-    TaskPriority, TaskStatus, Workflow, completed_dependencies, now_rfc3339,
+    TaskPriority, TaskStatus, Workflow, WorkflowEvent, completed_dependencies, now_rfc3339,
     validate_task_dependencies,
 };
 use pad_kernel::{
@@ -431,16 +431,6 @@ fn load_decisions(conn: &Connection, workflow_id: &str) -> Result<Vec<Decision>,
         .collect()
 }
 
-fn actor_wire(a: ActorType) -> &'static str {
-    match a {
-        ActorType::Owner => "owner",
-        ActorType::Kernel => "kernel",
-        ActorType::Module => "module",
-        ActorType::Agent => "agent",
-        ActorType::Adapter => "adapter",
-    }
-}
-
 /// A single-writer SQLite store.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -671,7 +661,7 @@ impl Store for SqliteStore {
                 req.event_id,
                 req.workflow_id,
                 sequence,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.command_id,
                 req.now,
@@ -875,7 +865,7 @@ impl Store for SqliteStore {
                 req.workflow_id,
                 sequence,
                 event_type,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.command_id,
                 req.now,
@@ -975,7 +965,7 @@ impl Store for SqliteStore {
             params![
                 req.event_id,
                 req.workflow_id,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.command_id,
                 req.now,
@@ -1133,7 +1123,7 @@ impl Store for SqliteStore {
                 req.event_id,
                 req.workflow_id,
                 sequence,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.command_id,
                 req.now,
@@ -1259,7 +1249,7 @@ impl Store for SqliteStore {
                 req.decision_id,
                 req.workflow_id,
                 req.content,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.now,
                 source_refs,
@@ -1279,7 +1269,7 @@ impl Store for SqliteStore {
             "decision": Decision {
                 decision_id: req.decision_id.clone(),
                 content: req.content.clone(),
-                author_type: actor_wire(req.actor_type).to_string(),
+                author_type: req.actor_type.as_str().to_string(),
                 author_ref: req.actor_ref.clone(),
                 created_at: req.now.clone(),
                 source_refs: req.source_refs.clone(),
@@ -1296,7 +1286,7 @@ impl Store for SqliteStore {
                 req.event_id,
                 req.workflow_id,
                 sequence,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.command_id,
                 req.now,
@@ -1466,7 +1456,7 @@ impl Store for SqliteStore {
                 req.workflow_id,
                 sequence,
                 req.event_type,
-                actor_wire(req.actor_type),
+                req.actor_type.as_str(),
                 req.actor_ref,
                 req.command_id,
                 req.now,
@@ -1569,6 +1559,80 @@ impl Store for SqliteStore {
             decisions,
             source_refs: Vec::new(),
         }))
+    }
+
+    fn list_events(
+        &self,
+        owner_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<Vec<WorkflowEvent>>, KernelError> {
+        let conn = self.lock()?;
+        let owned: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow \
+                 WHERE workflow_id = ?1 AND owner_id = ?2)",
+                params![workflow_id, owner_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if !owned {
+            return Ok(None);
+        }
+        let mut statement = conn
+            .prepare(
+                "SELECT event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+                        command_id, occurred_at, payload \
+                 FROM workflow_event WHERE workflow_id = ?1 ORDER BY sequence",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![workflow_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })
+            .map_err(storage)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?
+            .into_iter()
+            .map(
+                |(
+                    event_id,
+                    workflow_id,
+                    sequence,
+                    event_type,
+                    actor_type,
+                    actor_ref,
+                    command_id,
+                    occurred_at,
+                    payload,
+                )| {
+                    Ok(WorkflowEvent {
+                        event_id,
+                        workflow_id,
+                        sequence,
+                        event_type,
+                        actor_type: ActorType::from_wire(&actor_type).ok_or_else(|| {
+                            internal(format!("unknown actor type in store: {actor_type}"))
+                        })?,
+                        actor_ref,
+                        command_id,
+                        occurred_at,
+                        payload: serde_json::from_str(&payload)
+                            .map_err(|error| internal(format!("event payload parse: {error}")))?,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, KernelError>>()
+            .map(Some)
     }
 
     fn list_workflows(
