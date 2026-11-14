@@ -97,7 +97,8 @@ fn legacy_database_is_migrated_without_losing_rows() {
         applied,
         vec![
             (1, "0001_initial".to_string()),
-            (2, "0002_event_attribution".to_string())
+            (2, "0002_event_attribution".to_string()),
+            (3, "0003_decision".to_string())
         ]
     );
 

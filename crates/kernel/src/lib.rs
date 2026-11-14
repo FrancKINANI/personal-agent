@@ -10,7 +10,8 @@ pub mod validation;
 
 pub use service::{
     ApplicationService, CommandAttribution, CommandResult, CreateRequest, ListRequest,
-    TaskAddRequest, TaskMutation, TaskMutationRequest, TransitionRequest, UpdateRequest,
+    RecordDecisionRequest, TaskAddRequest, TaskMutation, TaskMutationRequest, TransitionRequest,
+    UpdateRequest,
 };
 
 pub use pad_domain as domain;
@@ -39,6 +40,9 @@ pub trait Store: Send + Sync {
 
     /// Apply or replay a revision-guarded project status transition.
     fn transition_project(&self, req: TransitionRequest) -> Result<MutationOutcome, KernelError>;
+
+    /// Record an owner-confirmed decision on an existing workflow.
+    fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError>;
 
     /// Add a proposed task to an existing workflow.
     fn add_task(&self, req: TaskAddRequest) -> Result<TaskMutationOutcome, KernelError>;
@@ -73,6 +77,10 @@ impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
 
     fn transition_project(&self, req: TransitionRequest) -> Result<MutationOutcome, KernelError> {
         (**self).transition_project(req)
+    }
+
+    fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError> {
+        (**self).record_decision(req)
     }
 
     fn add_task(&self, req: TaskAddRequest) -> Result<TaskMutationOutcome, KernelError> {

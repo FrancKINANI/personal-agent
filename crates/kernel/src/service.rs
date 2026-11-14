@@ -1,8 +1,8 @@
 //! Application services: the kernel's command path.
 
 use pad_domain::{
-    ActorType, COMMAND_VERSION, DataClass, KernelCommand, KernelError, MutationOutcome,
-    ProjectCompleteInput, ProjectCreateInput, ProjectListInput, ProjectStatus,
+    ActorType, COMMAND_VERSION, DataClass, DecisionRecordInput, KernelCommand, KernelError,
+    MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectListInput, ProjectStatus,
     ProjectTransitionInput, ProjectUpdateChanges, ProjectUpdateInput, Task, TaskActionInput,
     TaskAddInput, TaskStatus, TaskTransitionInput, TaskUpdateChanges, TaskUpdateInput, Workflow,
     new_id, now_rfc3339,
@@ -104,6 +104,24 @@ pub struct TransitionRequest {
     pub allowed_from: Vec<ProjectStatus>,
     pub reason: Option<String>,
     pub completion: Option<ProjectCompleteInput>,
+    pub actor_type: ActorType,
+    pub actor_ref: Option<String>,
+    pub now: String,
+    pub attribution: CommandAttribution,
+}
+
+/// A validated, authorized `decision.record` request handed to the store.
+#[derive(Debug, Clone)]
+pub struct RecordDecisionRequest {
+    pub command_id: String,
+    pub principal_id: String,
+    pub fingerprint: String,
+    pub workflow_id: String,
+    pub expected_revision: i64,
+    pub event_id: String,
+    pub decision_id: String,
+    pub content: String,
+    pub source_refs: Vec<String>,
     pub actor_type: ActorType,
     pub actor_ref: Option<String>,
     pub now: String,
@@ -274,6 +292,7 @@ impl<S: Store> ApplicationService<S> {
             "project.get" => self.get_project(cmd),
             "project.list" => self.list_projects(cmd),
             "project.update" => self.update_project(cmd),
+            "decision.record" => self.record_decision(cmd),
             "task.add" => self.add_task(cmd),
             "task.update" => self.update_task(cmd),
             "task.ready" | "task.start" | "task.wait" | "task.complete" | "task.cancel" => {
@@ -433,6 +452,66 @@ impl<S: Store> ApplicationService<S> {
             expected_revision,
             event_id: new_id("evt"),
             changes: input.changes,
+            actor_type: cmd.actor_type(),
+            actor_ref: cmd.actor_ref(),
+            now: now_rfc3339(),
+            attribution: attribution(cmd),
+        })?;
+        let (workflow_id, new_revision, event_id, replayed) = match outcome {
+            MutationOutcome::Applied {
+                workflow_id,
+                new_revision,
+                event_id,
+            } => (workflow_id, new_revision, event_id, false),
+            MutationOutcome::Replayed {
+                workflow_id,
+                new_revision,
+                event_id,
+            } => (workflow_id, new_revision, event_id, true),
+        };
+
+        Ok(CommandResult {
+            status: "completed",
+            command_id: cmd.command_id.clone(),
+            operation: cmd.operation.clone(),
+            workflow_id: Some(workflow_id),
+            new_revision: Some(new_revision),
+            event_id: Some(event_id),
+            replayed,
+            state: None,
+            task: None,
+            workflows: None,
+            next_cursor: None,
+        })
+    }
+
+    fn record_decision(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
+        let workflow_id = cmd.workflow_id.clone().ok_or_else(|| {
+            KernelError::InvalidEnvelope("decision.record requires workflow_id".into())
+        })?;
+        let expected_revision = cmd.expected_revision.ok_or_else(|| {
+            KernelError::InvalidEnvelope("decision.record requires expected_revision".into())
+        })?;
+        if cmd.actor_type() != ActorType::Owner {
+            return Err(KernelError::Forbidden(
+                "decision.record records owner-confirmed decisions; an agent proposal alone is \
+                 not enough"
+                    .into(),
+            ));
+        }
+        let input: DecisionRecordInput = serde_json::from_value(cmd.input.clone())
+            .map_err(|e| KernelError::SchemaViolation(format!("decision.record input: {e}")))?;
+
+        let outcome = self.store.record_decision(RecordDecisionRequest {
+            command_id: cmd.command_id.clone(),
+            principal_id: cmd.principal_id.clone(),
+            fingerprint: cmd.fingerprint(),
+            workflow_id,
+            expected_revision,
+            event_id: new_id("evt"),
+            decision_id: new_id("dec"),
+            content: input.content,
+            source_refs: cmd.source_refs.clone(),
             actor_type: cmd.actor_type(),
             actor_ref: cmd.actor_ref(),
             now: now_rfc3339(),

@@ -10,8 +10,8 @@ use pad_domain::{
     validate_task_dependencies,
 };
 use pad_kernel::{
-    CreateRequest, ListRequest, Store, TaskAddRequest, TaskMutation, TaskMutationOutcome,
-    TaskMutationRequest, TransitionRequest, UpdateRequest,
+    CreateRequest, ListRequest, RecordDecisionRequest, Store, TaskAddRequest, TaskMutation,
+    TaskMutationOutcome, TaskMutationRequest, TransitionRequest, UpdateRequest,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -79,6 +79,20 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_event_attribution",
         "ALTER TABLE workflow_event ADD COLUMN trace_id TEXT;
          ALTER TABLE workflow_event ADD COLUMN proposal_ref TEXT;",
+    ),
+    (
+        "0003_decision",
+        "CREATE TABLE IF NOT EXISTS decision (
+            decision_id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL REFERENCES workflow(workflow_id),
+            content     TEXT NOT NULL,
+            author_type TEXT NOT NULL,
+            author_ref  TEXT,
+            created_at  TEXT NOT NULL,
+            source_refs TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS decision_workflow
+            ON decision(workflow_id, created_at, decision_id);",
     ),
 ];
 
@@ -376,6 +390,45 @@ fn ensure_task_dependencies(
 ) -> Result<(), KernelError> {
     let tasks = load_tasks(conn, workflow_id)?;
     validate_task_dependencies(&tasks, task_id, dependency_ids)
+}
+
+fn load_decisions(conn: &Connection, workflow_id: &str) -> Result<Vec<Decision>, KernelError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT decision_id, content, author_type, author_ref, created_at, source_refs \
+             FROM decision WHERE workflow_id = ?1 \
+             ORDER BY created_at, decision_id",
+        )
+        .map_err(storage)?;
+    let rows = statement
+        .query_map(params![workflow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(storage)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(storage)?
+        .into_iter()
+        .map(
+            |(decision_id, content, author_type, author_ref, created_at, source_refs)| {
+                Ok(Decision {
+                    decision_id,
+                    content,
+                    author_type,
+                    author_ref,
+                    created_at,
+                    source_refs: serde_json::from_str(&source_refs)
+                        .map_err(|e| internal(format!("decision sources parse: {e}")))?,
+                })
+            },
+        )
+        .collect()
 }
 
 fn actor_wire(a: ActorType) -> &'static str {
@@ -1114,6 +1167,169 @@ impl Store for SqliteStore {
         })
     }
 
+    fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT fingerprint, workflow_id, new_revision, event_id \
+                 FROM command_log WHERE command_id = ?1",
+                params![req.command_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+
+        if let Some((fingerprint, workflow_id, revision, event_id)) = existing {
+            if fingerprint == req.fingerprint {
+                return Ok(MutationOutcome::Replayed {
+                    workflow_id: workflow_id.unwrap_or_default(),
+                    new_revision: revision.unwrap_or(0),
+                    event_id: event_id.unwrap_or_default(),
+                });
+            }
+            return Err(KernelError::IdempotencyConflict);
+        }
+
+        let revision: i64 = tx
+            .query_row(
+                "SELECT revision FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
+                params![req.workflow_id, req.principal_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(KernelError::NotFound)?;
+        if revision != req.expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        for source_ref in &req.source_refs {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_event \
+                     WHERE workflow_id = ?1 AND event_id = ?2) \
+                     OR EXISTS(SELECT 1 FROM task \
+                     WHERE workflow_id = ?1 AND task_id = ?2)",
+                    params![req.workflow_id, source_ref],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if !exists {
+                return Err(KernelError::DependencyUnavailable(format!(
+                    "source {source_ref} is not retained in this workflow"
+                )));
+            }
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE workflow SET revision = revision + 1, updated_at = ?1 \
+                 WHERE workflow_id = ?2 AND owner_id = ?3 AND revision = ?4",
+                params![
+                    req.now,
+                    req.workflow_id,
+                    req.principal_id,
+                    req.expected_revision
+                ],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        let new_revision = revision + 1;
+        let source_refs = serde_json::to_string(&req.source_refs)
+            .map_err(|e| internal(format!("decision sources serialize: {e}")))?;
+        tx.execute(
+            "INSERT INTO decision \
+             (decision_id, workflow_id, content, author_type, author_ref, created_at, source_refs) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                req.decision_id,
+                req.workflow_id,
+                req.content,
+                actor_wire(req.actor_type),
+                req.actor_ref,
+                req.now,
+                source_refs,
+            ],
+        )
+        .map_err(storage)?;
+
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_event \
+                 WHERE workflow_id = ?1",
+                params![req.workflow_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        let payload = serde_json::json!({
+            "decision": Decision {
+                decision_id: req.decision_id.clone(),
+                content: req.content.clone(),
+                author_type: actor_wire(req.actor_type).to_string(),
+                author_ref: req.actor_ref.clone(),
+                created_at: req.now.clone(),
+                source_refs: req.source_refs.clone(),
+            },
+            "revision": new_revision,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO workflow_event \
+             (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+              command_id, occurred_at, payload, trace_id, proposal_ref) \
+             VALUES (?1, ?2, ?3, 'decision.recorded', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                req.event_id,
+                req.workflow_id,
+                sequence,
+                actor_wire(req.actor_type),
+                req.actor_ref,
+                req.command_id,
+                req.now,
+                payload,
+                req.attribution.trace_id,
+                req.attribution.proposal_ref,
+            ],
+        )
+        .map_err(storage)?;
+
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                req.command_id,
+                req.fingerprint,
+                req.workflow_id,
+                req.expected_revision,
+                new_revision,
+                req.event_id
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(MutationOutcome::Applied {
+            workflow_id: req.workflow_id,
+            new_revision,
+            event_id: req.event_id,
+        })
+    }
+
     fn transition_project(&self, req: TransitionRequest) -> Result<MutationOutcome, KernelError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -1335,6 +1551,7 @@ impl Store for SqliteStore {
         let completion_criteria: Vec<String> = serde_json::from_str(&criteria)
             .map_err(|e| internal(format!("criteria parse: {e}")))?;
         let tasks = load_tasks(&tx, &id)?;
+        let decisions = load_decisions(&tx, &id)?;
         tx.commit().map_err(storage)?;
 
         Ok(Some(Workflow {
@@ -1349,7 +1566,7 @@ impl Store for SqliteStore {
             created_at: created,
             updated_at: updated,
             tasks,
-            decisions: Vec::<Decision>::new(),
+            decisions,
             source_refs: Vec::new(),
         }))
     }
@@ -1424,6 +1641,7 @@ impl Store for SqliteStore {
                     let completion_criteria = serde_json::from_str(&criteria)
                         .map_err(|e| internal(format!("criteria parse: {e}")))?;
                     let tasks = load_tasks(&tx, &id)?;
+                    let decisions = load_decisions(&tx, &id)?;
                     Ok(Workflow {
                         workflow_id: id,
                         owner_id: owner,
@@ -1436,7 +1654,7 @@ impl Store for SqliteStore {
                         created_at: created,
                         updated_at: updated,
                         tasks,
-                        decisions: Vec::<Decision>::new(),
+                        decisions,
                         source_refs: Vec::new(),
                     })
                 },

@@ -215,6 +215,13 @@ pub struct ProjectTransitionInput {
     pub reason: Option<String>,
 }
 
+/// The `decision.record` payload extracted after validation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRecordInput {
+    pub content: String,
+}
+
 /// Evidence attached to one project completion criterion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

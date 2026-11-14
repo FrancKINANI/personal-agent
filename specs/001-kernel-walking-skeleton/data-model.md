@@ -84,6 +84,24 @@ aggregate revision, with its event and idempotency result committed atomically.
 | `trace_id` | string | correlation id of the producing command |
 | `proposal_ref` | string \| null | agent proposal that produced the command |
 
+## Decision (persisted, append-only)
+
+| Field | Type | Rule |
+|---|---|---|
+| `decision_id` | id | primary key |
+| `workflow_id` | id | foreign key to the workflow |
+| `content` | string | required, 1..10000 characters |
+| `author_type` | enum | `owner` for the current slice |
+| `author_ref` | string \| null | actor id@version when applicable |
+| `created_at` | timestamp | RFC 3339 UTC |
+| `source_refs` | `id[]` | retained events or tasks of the same workflow |
+
+Decisions are listed in `(created_at, decision_id)` order. Recording one
+increments the workflow revision, appends a `decision.recorded` event and the
+command-log row in the same transaction. The kernel accepts only an
+owner-confirmed command: a non-owner origin is refused because an agent
+proposal alone is not a decision.
+
 ## CommandLog (persisted)
 
 | Field | Type | Rule |
@@ -102,6 +120,10 @@ aggregate revision, with its event and idempotency result committed atomically.
 - `project.get` performs no mutation.
 - `project.update` applies only its whitelisted `changes`, increments the
   workflow revision and appends `project.updated` atomically.
+- `decision.record` appends an owner-confirmed decision, increments the workflow
+  revision and appends `decision.recorded` atomically. It requires
+  `expected_revision`; its `source_refs` must resolve to a retained event or
+  task in the same workflow.
 - `project.activate`, `project.pause`, `project.resume`, `project.block`,
   `project.unblock`, `project.complete`, `project.cancel` and `project.archive`
   apply only their explicit state transitions and append a matching event in
@@ -125,7 +147,8 @@ aggregate revision, with its event and idempotency result committed atomically.
 Both adapters keep a `schema_meta` table (`version`, `name`, `checksum`,
 `applied_at`) and apply ordered, checksummed, forward-only migrations inside a
 transaction per entry. An existing database without `schema_meta` replays
-`0001_initial` (`CREATE TABLE IF NOT EXISTS`) and `0002_event_attribution`
-(adds `trace_id` and `proposal_ref` to `workflow_event`) without losing rows. A
+`0001_initial` (`CREATE TABLE IF NOT EXISTS`), `0002_event_attribution`
+(adds `trace_id` and `proposal_ref` to `workflow_event`) and `0003_decision`
+(creates the decision table and its workflow index) without losing rows. A
 checksum mismatch, a missing version or a schema newer than the build refuses
 to open.

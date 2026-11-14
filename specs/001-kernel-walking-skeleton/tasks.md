@@ -158,6 +158,12 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T043 Test attribution persistence, incomplete-origin refusal, legacy-database migration, tampered-checksum refusal, the D3/unknown policy and `extensions` in the fingerprint.
 - [x] T044 Align the implementation docs and tooling pins (edition 2024, Rust 1.98.0, Node 26.7.0, Node checker counts).
 
+## Phase 13: Owner-confirmed decisions
+
+- [x] T045 Add the append-only `decision` table through migration `0003_decision` and load decisions in both read paths.
+- [x] T046 Implement `decision.record`: owner-only policy, revision-guarded write, `decision.recorded` event with attribution, idempotent replay and source retention.
+- [x] T047 Test persistence and read-back, replay/conflict/stale revision, agent refusal, unresolved sources, unknown payload fields and event trace.
+
 ---
 
 ## Historical verification record
@@ -188,12 +194,12 @@ Refusal paths verified through the CLI: unknown `input` field and invalid
 JSON, unreadable file and a CLI/command operation mismatch → `invalid_envelope`;
 unknown `workflow_id` → `not_found`. All exit 1 and persist nothing.
 
-Current verification after T032 and T037-T044:
+Current verification after T032 and T037-T047:
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 38 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo test --workspace` | 44 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
 | `npm run check` (`tools/contract-check`) | 32 valid accepted, 50 invalid rejected, transition examples passed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `git diff --check` | not applicable — the implementation repository is not under Git |
