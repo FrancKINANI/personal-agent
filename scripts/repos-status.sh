@@ -4,8 +4,7 @@
 set -u
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-docs="$here/../personal-agent-architecture"
-[ -d "$docs" ] && docs=$(cd "$docs" && pwd)
+docs=$(bash "$here/scripts/docs-repo.sh" 2>/dev/null || true)
 
 describe() {
   local path=$1 label=$2 branch dirty ahead last

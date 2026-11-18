@@ -16,11 +16,11 @@ run = "specify check"
 
 [tasks."contracts:sync"]
 description = "Copy the canonical contracts from the architecture repository"
-run = "rsync -a --delete ../personal-agent-architecture/docs/specs/schemas/ contracts/"
+run = "rsync -a --delete \"$(bash scripts/docs-repo.sh)/docs/specs/schemas/\" contracts/"
 
 [tasks."contracts:check"]
 description = "Fail if contracts/ has drifted from the architecture repository"
-run = "diff -ru ../personal-agent-architecture/docs/specs/schemas contracts"
+run = "diff -ru \"$(bash scripts/docs-repo.sh)/docs/specs/schemas\" contracts"
 
 [tasks."repos:status"]
 description = "Summarize both repositories and the contract drift"
