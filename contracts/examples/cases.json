@@ -89,6 +89,22 @@
       "def": "KernelCommand",
       "expect": [{ "instancePath": "/input/maximum_data_class", "keyword": "enum" }]
     },
+    "KernelCommand.project.create.maximum_data_class_D3.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/maximum_data_class", "keyword": "enum" }]
+    },
+    "KernelCommand.project.create.maximum_data_class_unknown.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input/maximum_data_class", "keyword": "enum" }]
+    },
+    "WorkflowState.maximum_data_class_D3.json": {
+      "def": "WorkflowState",
+      "expect": [{ "instancePath": "/maximum_data_class", "keyword": "enum" }]
+    },
+    "WorkflowState.maximum_data_class_unknown.json": {
+      "def": "WorkflowState",
+      "expect": [{ "instancePath": "/maximum_data_class", "keyword": "enum" }]
+    },
     "KernelCommand.project.create.no_criteria.json": {
       "def": "KernelCommand",
       "expect": [{ "instancePath": "/input/completion_criteria", "keyword": "minItems" }]

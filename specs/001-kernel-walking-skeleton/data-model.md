@@ -24,9 +24,9 @@ Field names and constraints mirror `contracts/core-contracts.schema.json`
 ## Operation payloads (input)
 
 - **project.create**: `title` (1..512), `objective` (0..10000),
-  `completion_criteria` (1..100 strings), `maximum_data_class` (D0..D3|unknown).
-  The kernel refuses `D3` and `unknown` at creation; the initial profile only
-  accepts D0, D1 and D2 workflows.
+  `completion_criteria` (1..100 strings), `maximum_data_class` (contract: `D0`,
+  `D1` or `D2`). Schema validation refuses `D3` and `unknown` before
+  persistence; the initial profile accepts only D0, D1 and D2 workflows.
 - **project.get**: empty object.
 - **project.update**: `changes` with at least one of `title`, `objective`, or
   `completion_criteria`; no other workflow fields may be changed by this
@@ -56,7 +56,7 @@ Field names and constraints mirror `contracts/core-contracts.schema.json`
 | `objective` | string | required |
 | `completion_criteria` | string[] | at least one |
 | `status` | enum | `draft`…`archived`; created as `draft` |
-| `maximum_data_class` | enum | D0..D3 or unknown |
+| `maximum_data_class` | enum | `D0`, `D1` or `D2` |
 | `revision` | integer | starts at 1, monotonic |
 | `created_at` / `updated_at` | timestamp | RFC 3339 UTC |
 | `tasks` | `Task[]` | persisted tasks in stable task-ID order |

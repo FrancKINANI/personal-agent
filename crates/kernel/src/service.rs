@@ -370,11 +370,6 @@ impl<S: Store> ApplicationService<S> {
     fn create_project(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
         let input: ProjectCreateInput = serde_json::from_value(cmd.input.clone())
             .map_err(|e| KernelError::SchemaViolation(format!("project.create input: {e}")))?;
-        if matches!(input.maximum_data_class, DataClass::D3 | DataClass::Unknown) {
-            return Err(KernelError::Forbidden(
-                "workflow maximum_data_class must be D0, D1 or D2".into(),
-            ));
-        }
 
         let request = CreateRequest {
             command_id: cmd.command_id.clone(),

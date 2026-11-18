@@ -80,6 +80,14 @@
         "unknown"
       ]
     },
+    "WorkflowDataClass": {
+      "description": "Data classes permitted in authoritative workflows by the initial implementation profile.",
+      "enum": [
+        "D0",
+        "D1",
+        "D2"
+      ]
+    },
     "ImpactLevel": {
       "enum": [
         "I0",
@@ -1025,7 +1033,7 @@
           ]
         },
         "maximum_data_class": {
-          "$ref": "#/$defs/DataClass"
+          "$ref": "#/$defs/WorkflowDataClass"
         },
         "revision": {
           "type": "integer",
@@ -1544,7 +1552,7 @@
           }
         },
         "maximum_data_class": {
-          "$ref": "#/$defs/DataClass"
+          "$ref": "#/$defs/WorkflowDataClass"
         }
       }
     },

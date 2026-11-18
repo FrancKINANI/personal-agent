@@ -1,5 +1,5 @@
-//! Command attribution, origin completeness and data-class policy are enforced
-//! by the kernel and persisted on the audit event.
+//! Command attribution, origin completeness and the workflow data-class limit
+//! are enforced at the kernel boundary and persisted on the audit event.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -110,7 +110,10 @@ fn absent_origin_remains_valid_and_owner_origin_is_allowed() {
 fn project_create_refuses_d3_and_unknown_data_classes() {
     for class in ["D3", "unknown"] {
         let err = execute(command(class, Value::Null, None)).expect_err("refused class");
-        assert!(matches!(err, KernelError::Forbidden(_)), "{class}: {err:?}");
+        assert!(
+            matches!(err, KernelError::SchemaViolation(_)),
+            "{class}: {err:?}"
+        );
     }
     for class in ["D0", "D1", "D2"] {
         assert!(

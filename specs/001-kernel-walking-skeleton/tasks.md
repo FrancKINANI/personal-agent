@@ -154,7 +154,7 @@ conflict; mutation on a stale revision → revision conflict.
 
 - [x] T040 Enforce origin completeness in the kernel: an omitted origin or an owner origin is valid; a non-owner origin requires `actor_id` + `actor_version`, and an agent origin also requires `proposal_ref`.
 - [x] T041 Persist `trace_id` and `origin.proposal_ref` on `workflow_event` through ordered, checksummed, forward-only migrations (`schema_meta`) in both adapters.
-- [x] T042 Refuse `maximum_data_class` `D3` and `unknown` at `project.create`; move the project transition matrix and task dependency guards into `pad-domain` so both adapters share them.
+- [x] T042 Refuse `maximum_data_class` `D3` and `unknown` in the workflow contract so `project.create` cannot persist them; move the project transition matrix and task dependency guards into `pad-domain` so both adapters share them.
 - [x] T043 Test attribution persistence, incomplete-origin refusal, legacy-database migration, tampered-checksum refusal, the D3/unknown policy and `extensions` in the fingerprint.
 - [x] T044 Align the implementation docs and tooling pins (edition 2024, Rust 1.98.0, Node 26.7.0, Node checker counts).
 
