@@ -5,14 +5,14 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use pad_domain::{
-    ActorType, DataClass, Decision, KernelError, MutationOutcome, ProjectStatus, Task,
-    TaskPriority, TaskStatus, Workflow, WorkflowEvent, completed_dependencies, now_rfc3339,
-    validate_task_dependencies,
+    ActorType, Approval, ApprovalStatus, DELETION_ACTION, DataClass, Decision, ImpactLevel,
+    KernelError, MutationOutcome, ProjectStatus, Task, TaskPriority, TaskStatus, Workflow,
+    WorkflowEvent, completed_dependencies, now_rfc3339, validate_task_dependencies,
 };
 use pad_kernel::{
-    CreateRequest, DeleteRequest, DeletionOutcome, ListRequest, RecordDecisionRequest, Store,
-    TaskAddRequest, TaskMutation, TaskMutationOutcome, TaskMutationRequest, TransitionRequest,
-    UpdateRequest,
+    ApprovalOutcome, CreateRequest, DeleteRequest, DeletionOutcome, IssueApprovalRequest,
+    ListRequest, RecordDecisionRequest, Store, TaskAddRequest, TaskMutation, TaskMutationOutcome,
+    TaskMutationRequest, TransitionRequest, UpdateRequest,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -103,6 +103,34 @@ const MIGRATIONS: &[(&str, &str)] = &[
             deleted_at     TEXT NOT NULL,
             final_revision INTEGER NOT NULL
         );",
+    ),
+    (
+        // The approval row deliberately has no foreign key to `workflow`: it is
+        // the evidence of the confirmation that authorized a deletion, so it
+        // outlives the purge like the tombstone does.
+        "0005_approval",
+        "CREATE TABLE IF NOT EXISTS approval (
+            approval_id           TEXT PRIMARY KEY,
+            principal_id          TEXT NOT NULL,
+            request_id            TEXT NOT NULL,
+            workflow_id           TEXT,
+            action_id             TEXT NOT NULL,
+            action_fingerprint    TEXT NOT NULL,
+            capability_id         TEXT NOT NULL,
+            target                TEXT NOT NULL,
+            parameters_summary    TEXT NOT NULL,
+            outbound_data_classes TEXT NOT NULL,
+            destination           TEXT,
+            impact_level          TEXT NOT NULL,
+            consequences          TEXT NOT NULL,
+            reversibility         TEXT NOT NULL,
+            created_at            TEXT NOT NULL,
+            expires_at            TEXT NOT NULL,
+            status                TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS approval_open
+            ON approval(workflow_id, action_id, status);
+        ALTER TABLE command_log ADD COLUMN approval_id TEXT;",
     ),
 ];
 
@@ -198,6 +226,50 @@ fn status_wire(s: ProjectStatus) -> &'static str {
         ProjectStatus::Cancelled => "cancelled",
         ProjectStatus::Archived => "archived",
     }
+}
+
+/// Report a stored approval value that cannot be decoded as corruption rather
+/// than silently dropping evidence.
+fn corrupt_approval(column: &str, detail: impl std::fmt::Display) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("approval column {column}: {detail}"),
+        )),
+    )
+}
+
+fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
+    let status: String = row.get("status")?;
+    let impact_level: String = row.get("impact_level")?;
+    let target: String = row.get("target")?;
+    let classes: String = row.get("outbound_data_classes")?;
+    let consequences: String = row.get("consequences")?;
+    Ok(Approval {
+        approval_id: row.get("approval_id")?,
+        principal_id: row.get("principal_id")?,
+        request_id: row.get("request_id")?,
+        workflow_id: row.get("workflow_id")?,
+        action_id: row.get("action_id")?,
+        action_fingerprint: row.get("action_fingerprint")?,
+        capability_id: row.get("capability_id")?,
+        target: serde_json::from_str(&target).map_err(|e| corrupt_approval("target", e))?,
+        parameters_summary: row.get("parameters_summary")?,
+        outbound_data_classes: serde_json::from_str(&classes)
+            .map_err(|e| corrupt_approval("outbound_data_classes", e))?,
+        destination: row.get("destination")?,
+        impact_level: ImpactLevel::from_wire(&impact_level)
+            .ok_or_else(|| corrupt_approval("impact_level", &impact_level))?,
+        consequences: serde_json::from_str(&consequences)
+            .map_err(|e| corrupt_approval("consequences", e))?,
+        reversibility: row.get("reversibility")?,
+        created_at: row.get("created_at")?,
+        expires_at: row.get("expires_at")?,
+        status: ApprovalStatus::from_wire(&status)
+            .ok_or_else(|| corrupt_approval("status", &status))?,
+    })
 }
 
 fn status_parse(s: &str) -> Result<ProjectStatus, KernelError> {
@@ -1330,6 +1402,156 @@ impl Store for SqliteStore {
         })
     }
 
+    fn issue_approval(&self, req: IssueApprovalRequest) -> Result<ApprovalOutcome, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT fingerprint, approval_id, event_id \
+                 FROM command_log WHERE command_id = ?1",
+                params![req.command_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+
+        if let Some((fingerprint, approval_id, event_id)) = existing {
+            if fingerprint != req.fingerprint {
+                return Err(KernelError::IdempotencyConflict);
+            }
+            let approval_id = approval_id
+                .ok_or_else(|| internal("approval command logged without an approval_id"))?;
+            let approval = tx
+                .query_row(
+                    "SELECT * FROM approval WHERE approval_id = ?1",
+                    params![approval_id],
+                    approval_from_row,
+                )
+                .optional()
+                .map_err(storage)?
+                .ok_or_else(|| internal("approval row missing for a replayed command"))?;
+            tx.commit().map_err(storage)?;
+            return Ok(ApprovalOutcome {
+                approval,
+                event_id: event_id.unwrap_or_default(),
+                replayed: true,
+            });
+        }
+
+        let revision: i64 = tx
+            .query_row(
+                "SELECT revision FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
+                params![req.approval.workflow_id, req.approval.principal_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(KernelError::NotFound)?;
+        if revision != req.expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+
+        let target = serde_json::to_string(&req.approval.target)
+            .map_err(|e| internal(format!("approval target serialize: {e}")))?;
+        let classes = serde_json::to_string(&req.approval.outbound_data_classes)
+            .map_err(|e| internal(format!("approval classes serialize: {e}")))?;
+        let consequences = serde_json::to_string(&req.approval.consequences)
+            .map_err(|e| internal(format!("approval consequences serialize: {e}")))?;
+        tx.execute(
+            "INSERT INTO approval \
+             (approval_id, principal_id, request_id, workflow_id, action_id, \
+              action_fingerprint, capability_id, target, parameters_summary, \
+              outbound_data_classes, destination, impact_level, consequences, \
+              reversibility, created_at, expires_at, status) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                req.approval.approval_id,
+                req.approval.principal_id,
+                req.approval.request_id,
+                req.approval.workflow_id,
+                req.approval.action_id,
+                req.approval.action_fingerprint,
+                req.approval.capability_id,
+                target,
+                req.approval.parameters_summary,
+                classes,
+                req.approval.destination,
+                req.approval.impact_level.as_str(),
+                consequences,
+                req.approval.reversibility,
+                req.approval.created_at,
+                req.approval.expires_at,
+                req.approval.status.as_str(),
+            ],
+        )
+        .map_err(storage)?;
+
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_event \
+                 WHERE workflow_id = ?1",
+                params![req.approval.workflow_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        let payload = serde_json::json!({
+            "approval": req.approval,
+            "revision": revision,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO workflow_event \
+             (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+              command_id, occurred_at, payload, trace_id, proposal_ref) \
+             VALUES (?1, ?2, ?3, 'approval.issued', ?4, NULL, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                req.event_id,
+                req.approval.workflow_id,
+                sequence,
+                ActorType::Owner.as_str(),
+                req.command_id,
+                req.approval.created_at,
+                payload,
+                req.attribution.trace_id,
+                req.attribution.proposal_ref,
+            ],
+        )
+        .map_err(storage)?;
+
+        tx.execute(
+            "INSERT INTO command_log \
+             (command_id, fingerprint, workflow_id, base_revision, new_revision, \
+              event_id, approval_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                req.command_id,
+                req.fingerprint,
+                req.approval.workflow_id,
+                revision,
+                revision,
+                req.event_id,
+                req.approval.approval_id,
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(ApprovalOutcome {
+            approval: req.approval,
+            event_id: req.event_id,
+            replayed: false,
+        })
+    }
+
     fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -1389,6 +1611,34 @@ impl Store for SqliteStore {
             .ok_or(KernelError::NotFound)?;
         if revision != req.expected_revision {
             return Err(KernelError::RevisionConflict);
+        }
+
+        // Consume the approval in the same transaction as the purge: a token
+        // authorizes exactly one deletion, for this owner, action, workflow and
+        // revision, and only before it expires.
+        let consumed = tx
+            .execute(
+                "UPDATE approval SET status = 'consumed' \
+                 WHERE approval_id = ?1 AND principal_id = ?2 AND action_id = ?3 \
+                   AND workflow_id = ?4 AND action_fingerprint = ?5 \
+                   AND status = 'pending' \
+                   AND julianday(expires_at) > julianday(?6)",
+                params![
+                    req.approval_id,
+                    req.principal_id,
+                    DELETION_ACTION,
+                    req.workflow_id,
+                    req.approval_fingerprint,
+                    req.now
+                ],
+            )
+            .map_err(storage)?;
+        if consumed != 1 {
+            return Err(KernelError::Forbidden(
+                "project.delete requires a pending approval issued for this workflow, \
+                 owner and revision"
+                    .into(),
+            ));
         }
 
         // Children first: `task` and `decision` hold the only foreign keys.

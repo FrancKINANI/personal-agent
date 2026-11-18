@@ -263,10 +263,165 @@ pub struct ProjectExportInput {
 }
 
 /// The `project.delete` payload extracted after validation.
+///
+/// `confirmation_id` is the `approval_id` returned by `approval.issue`, not the
+/// target workflow: the owner confirms a scope the kernel generated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectDeleteInput {
     pub confirmation_id: String,
+}
+
+/// The `approval.issue` payload extracted after validation.
+///
+/// The target workflow and the reviewed revision live on the command envelope,
+/// so the payload is empty; the kernel decides which action is being approved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalIssueInput {}
+
+/// Declared impact of an action, from local computation to a high-consequence
+/// external effect (see `ACTION_IMPACT_AND_APPROVAL.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImpactLevel {
+    #[serde(rename = "I0")]
+    I0,
+    #[serde(rename = "I1")]
+    I1,
+    #[serde(rename = "I2")]
+    I2,
+    #[serde(rename = "I3")]
+    I3,
+    #[serde(rename = "I4")]
+    I4,
+}
+
+/// Lifecycle of an approval token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Revoked,
+    Consumed,
+}
+
+impl ApprovalStatus {
+    /// Wire and storage spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Approved => "approved",
+            ApprovalStatus::Rejected => "rejected",
+            ApprovalStatus::Expired => "expired",
+            ApprovalStatus::Revoked => "revoked",
+            ApprovalStatus::Consumed => "consumed",
+        }
+    }
+
+    /// Parse a stored or received status.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(ApprovalStatus::Pending),
+            "approved" => Some(ApprovalStatus::Approved),
+            "rejected" => Some(ApprovalStatus::Rejected),
+            "expired" => Some(ApprovalStatus::Expired),
+            "revoked" => Some(ApprovalStatus::Revoked),
+            "consumed" => Some(ApprovalStatus::Consumed),
+            _ => None,
+        }
+    }
+}
+
+impl ImpactLevel {
+    /// Wire and storage spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImpactLevel::I0 => "I0",
+            ImpactLevel::I1 => "I1",
+            ImpactLevel::I2 => "I2",
+            ImpactLevel::I3 => "I3",
+            ImpactLevel::I4 => "I4",
+        }
+    }
+
+    /// Parse a stored or received impact level.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "I0" => Some(ImpactLevel::I0),
+            "I1" => Some(ImpactLevel::I1),
+            "I2" => Some(ImpactLevel::I2),
+            "I3" => Some(ImpactLevel::I3),
+            "I4" => Some(ImpactLevel::I4),
+            _ => None,
+        }
+    }
+}
+
+/// The action the kernel can currently issue an approval for.
+pub const DELETION_ACTION: &str = "project.delete";
+
+/// How long an issued approval stays usable.
+///
+/// A destructive confirmation is requested immediately before the effect, so
+/// the window is minutes, not hours.
+pub const APPROVAL_TTL_SECONDS: i64 = 600;
+
+/// A kernel-issued approval: the single-use authority behind one destructive
+/// action, shown to the owner before it is consumed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub approval_id: String,
+    pub principal_id: String,
+    pub request_id: String,
+    pub workflow_id: Option<String>,
+    pub action_id: String,
+    pub action_fingerprint: String,
+    pub capability_id: String,
+    pub target: Value,
+    pub parameters_summary: String,
+    pub outbound_data_classes: Vec<DataClass>,
+    pub destination: Option<String>,
+    pub impact_level: ImpactLevel,
+    pub consequences: Vec<String>,
+    pub reversibility: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub status: ApprovalStatus,
+}
+
+/// Canonical fingerprint of what an approval authorizes.
+///
+/// Every retained mutation bumps the workflow revision, so the revision names
+/// the exact state the owner reviewed. Binding the action, target, owner and
+/// revision is enough to reject a stale approval.
+pub fn approval_fingerprint(
+    principal_id: &str,
+    action_id: &str,
+    workflow_id: &str,
+    revision: i64,
+) -> String {
+    let canonical = serde_json::json!({
+        "action_id": action_id,
+        "principal_id": principal_id,
+        "revision": revision,
+        "workflow_id": workflow_id,
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    format!("sha256:{:x}", Sha256::digest(&bytes))
+}
+
+/// Deadline of an approval issued at `created_at`.
+pub fn approval_expires_at(created_at: &str) -> String {
+    let parsed =
+        time::OffsetDateTime::parse(created_at, &time::format_description::well_known::Rfc3339)
+            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    (parsed + time::Duration::seconds(APPROVAL_TTL_SECONDS))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:10Z".to_string())
 }
 
 /// Evidence attached to one project completion criterion.

@@ -1,11 +1,13 @@
 //! Application services: the kernel's command path.
 
 use pad_domain::{
-    ActorType, COMMAND_VERSION, DataClass, DecisionRecordInput, ExportFormat, KernelCommand,
-    KernelError, MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectDeleteInput,
+    ActorType, Approval, ApprovalIssueInput, ApprovalStatus, COMMAND_VERSION, DELETION_ACTION,
+    DataClass, DecisionRecordInput, ExportFormat, ImpactLevel, KernelCommand, KernelError,
+    MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectDeleteInput,
     ProjectExportInput, ProjectListInput, ProjectStatus, ProjectTransitionInput,
     ProjectUpdateChanges, ProjectUpdateInput, Task, TaskActionInput, TaskAddInput, TaskStatus,
-    TaskTransitionInput, TaskUpdateChanges, TaskUpdateInput, Workflow, new_id, now_rfc3339,
+    TaskTransitionInput, TaskUpdateChanges, TaskUpdateInput, Workflow, approval_expires_at,
+    approval_fingerprint, new_id, now_rfc3339,
 };
 
 use crate::export::render;
@@ -101,7 +103,20 @@ pub struct DeleteRequest {
     pub fingerprint: String,
     pub workflow_id: String,
     pub expected_revision: i64,
+    pub approval_id: String,
+    pub approval_fingerprint: String,
     pub now: String,
+}
+
+/// A kernel-issued approval handed to the store for persistence.
+#[derive(Debug, Clone)]
+pub struct IssueApprovalRequest {
+    pub command_id: String,
+    pub fingerprint: String,
+    pub event_id: String,
+    pub approval: Approval,
+    pub expected_revision: i64,
+    pub attribution: CommandAttribution,
 }
 
 /// A validated, authorized project transition handed to the store.
@@ -234,6 +249,7 @@ pub struct CommandResult {
     pub workflows: Option<Vec<Workflow>>,
     pub next_cursor: Option<String>,
     pub export: Option<ExportDocument>,
+    pub approval: Option<Approval>,
     pub deletion: Option<DeletionReceipt>,
 }
 
@@ -329,6 +345,7 @@ impl<S: Store> ApplicationService<S> {
             "project.update" => self.update_project(cmd),
             "project.export" => self.export_project(cmd),
             "project.delete" => self.delete_project(cmd),
+            "approval.issue" => self.issue_approval(cmd),
             "decision.record" => self.record_decision(cmd),
             "task.add" => self.add_task(cmd),
             "task.update" => self.update_task(cmd),
@@ -362,6 +379,7 @@ impl<S: Store> ApplicationService<S> {
             task: Some(outcome.task),
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: None,
         }
@@ -413,6 +431,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: None,
         })
@@ -440,6 +459,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: None,
         })
@@ -485,6 +505,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: Some(ExportDocument {
                 format: input.format,
                 content,
@@ -493,11 +514,113 @@ impl<S: Store> ApplicationService<S> {
         })
     }
 
+    /// Issue the single-use owner confirmation for one destructive action.
+    ///
+    /// The kernel, not the adapter, computes the scope: it loads the workflow
+    /// the owner asked about, binds the approval to that revision and returns
+    /// the summary the owner must see before confirming.
+    fn issue_approval(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
+        let _input: ApprovalIssueInput = serde_json::from_value(cmd.input.clone())
+            .map_err(|e| KernelError::SchemaViolation(format!("approval.issue input: {e}")))?;
+        let workflow_id = cmd.workflow_id.clone().ok_or_else(|| {
+            KernelError::InvalidEnvelope("approval.issue requires workflow_id".into())
+        })?;
+        let expected_revision = cmd.expected_revision.ok_or_else(|| {
+            KernelError::InvalidEnvelope("approval.issue requires expected_revision".into())
+        })?;
+        if cmd.actor_type() != ActorType::Owner {
+            return Err(KernelError::Forbidden(
+                "approval.issue is an explicit owner action".into(),
+            ));
+        }
+
+        let state = self
+            .store
+            .get_workflow(&cmd.principal_id, &workflow_id)?
+            .ok_or(KernelError::NotFound)?;
+        if state.revision != expected_revision {
+            return Err(KernelError::RevisionConflict);
+        }
+        let events = self
+            .store
+            .list_events(&cmd.principal_id, &workflow_id)?
+            .ok_or(KernelError::NotFound)?;
+
+        let created_at = now_rfc3339();
+        let approval = Approval {
+            approval_id: new_id("apv"),
+            principal_id: cmd.principal_id.clone(),
+            request_id: cmd.request_id.clone(),
+            workflow_id: Some(workflow_id.clone()),
+            action_id: DELETION_ACTION.to_string(),
+            action_fingerprint: approval_fingerprint(
+                &cmd.principal_id,
+                DELETION_ACTION,
+                &workflow_id,
+                state.revision,
+            ),
+            capability_id: "kernel".to_string(),
+            target: serde_json::json!({
+                "workflow_id": workflow_id,
+                "revision": state.revision,
+            }),
+            parameters_summary: format!(
+                "Permanently delete workflow {workflow_id} at revision {}: \
+                 tasks {}, decisions {}, events {}.",
+                state.revision,
+                state.tasks.len(),
+                state.decisions.len(),
+                events.len()
+            ),
+            outbound_data_classes: Vec::new(),
+            destination: None,
+            impact_level: ImpactLevel::I4,
+            consequences: vec![
+                "The workflow, its tasks, its decisions and its event history are removed \
+                 from the local store."
+                    .to_string(),
+                "A content-free tombstone and the deletion receipt remain.".to_string(),
+                "Backups are not purged and no off-host deletion ledger exists yet.".to_string(),
+            ],
+            reversibility: "Irreversible in the local store; no restore path is implemented."
+                .to_string(),
+            expires_at: approval_expires_at(&created_at),
+            created_at,
+            status: ApprovalStatus::Pending,
+        };
+
+        let outcome = self.store.issue_approval(IssueApprovalRequest {
+            command_id: cmd.command_id.clone(),
+            fingerprint: cmd.fingerprint(),
+            event_id: new_id("evt"),
+            approval,
+            expected_revision,
+            attribution: attribution(cmd),
+        })?;
+
+        Ok(CommandResult {
+            status: "completed",
+            command_id: cmd.command_id.clone(),
+            operation: cmd.operation.clone(),
+            workflow_id: outcome.approval.workflow_id.clone(),
+            new_revision: None,
+            event_id: Some(outcome.event_id),
+            replayed: outcome.replayed,
+            state: None,
+            task: None,
+            workflows: None,
+            next_cursor: None,
+            export: None,
+            approval: Some(outcome.approval),
+            deletion: None,
+        })
+    }
+
     /// Purge one authorized workflow and return its minimal receipt.
     ///
-    /// Deletion is an explicit owner action. Until an approval mechanism issues
-    /// confirmation tokens, the kernel requires `confirmation_id` to equal the
-    /// target `workflow_id`, so the caller must name the object it destroys.
+    /// Deletion is an explicit owner action confirmed by an approval the kernel
+    /// issued for this workflow at this revision. The store consumes the
+    /// approval atomically with the purge, so a token authorizes one deletion.
     fn delete_project(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
         let workflow_id = cmd.workflow_id.clone().ok_or_else(|| {
             KernelError::InvalidEnvelope("project.delete requires workflow_id".into())
@@ -512,19 +635,20 @@ impl<S: Store> ApplicationService<S> {
         }
         let input: ProjectDeleteInput = serde_json::from_value(cmd.input.clone())
             .map_err(|e| KernelError::SchemaViolation(format!("project.delete input: {e}")))?;
-        if input.confirmation_id != workflow_id {
-            return Err(KernelError::Forbidden(
-                "project.delete requires confirmation_id to equal workflow_id in this profile"
-                    .into(),
-            ));
-        }
 
         let outcome = self.store.delete_workflow(DeleteRequest {
             command_id: cmd.command_id.clone(),
             principal_id: cmd.principal_id.clone(),
             fingerprint: cmd.fingerprint(),
+            approval_fingerprint: approval_fingerprint(
+                &cmd.principal_id,
+                DELETION_ACTION,
+                &workflow_id,
+                expected_revision,
+            ),
             workflow_id: workflow_id.clone(),
             expected_revision,
+            approval_id: input.confirmation_id,
             now: now_rfc3339(),
         })?;
 
@@ -540,6 +664,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: Some(DeletionReceipt {
                 workflow_id: outcome.workflow_id,
@@ -574,6 +699,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: Some(workflows),
             next_cursor,
             export: None,
+            approval: None,
             deletion: None,
         })
     }
@@ -626,6 +752,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: None,
         })
@@ -688,6 +815,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: None,
         })
@@ -731,6 +859,7 @@ impl<S: Store> ApplicationService<S> {
             task: Some(outcome.task),
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: None,
         })
@@ -941,6 +1070,7 @@ impl<S: Store> ApplicationService<S> {
             task: None,
             workflows: None,
             next_cursor: None,
+            approval: None,
             export: None,
             deletion: None,
         })

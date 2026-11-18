@@ -97,12 +97,14 @@ second event.
 - **FR-013**: `project.list` MUST return only workflows owned by the principal, in deterministic `workflow_id` order, with schema-bounded filters and exclusive keyset pagination.
 - **FR-014**: `project.export` MUST render one authorized workflow, including its state, tasks, decisions, versions, classes and events, as `markdown` or `json`; it MUST NOT mutate state, write an event, or read another owner's workflow, and it MUST refuse an agent-originated command.
 - **FR-015**: `project.delete` MUST be an owner-only, revision-guarded purge of one workflow and its tasks, decisions, events and earlier command-log rows, leaving a tombstone without a foreign key and a minimal receipt; it MUST write no business deletion event and MUST retain no business text in the tombstone.
+- **FR-016**: `approval.issue` MUST let only the owner obtain a single-use, expiring confirmation bound to the action, the target workflow and the reviewed revision; issuing MUST append its own audit event, MUST NOT mutate the workflow, and MUST replay idempotently. A destructive command MUST consume that approval exactly once, atomically with its effect, and MUST refuse an unknown, foreign, stale or expired approval without destroying anything.
 
 ### Key Entities *(include if feature involves data)*
 
 - **Workflow**: an owner's project; carries title, objective, completion criteria, status, maximum data class, revision and timestamps.
 - **Workflow event**: an append-only, attributed record of a mutation, holding a sequence, type, actor and a minimal payload.
-- **Command log entry**: the idempotency and recovery record keyed by `command_id`, holding a request fingerprint and the resulting revision/event.
+- **Approval**: a kernel-issued, single-use confirmation for one destructive action, holding the target, the scope fingerprint, the consequences, a deadline and a status; the consumed row outlives the workflow as content-free evidence.
+- **Command log entry**: the idempotency and recovery record keyed by `command_id`, holding a request fingerprint, the resulting revision/event and the approval produced by `approval.issue`.
 
 ## Success Criteria *(mandatory)*
 
@@ -124,4 +126,5 @@ second event.
 - `project.list` defaults to 50 rows (maximum 100), optionally filters by status and literal substring in title/objective, and returns `workflows` plus an exclusive `next_cursor`. Both adapters provide ASCII case-insensitive substring matching.
 - `decision.record` records an owner-confirmed decision on an existing workflow. The kernel refuses a non-owner origin for this operation because an agent proposal alone is not a decision, and it requires every source reference to resolve to a retained event or task in the same workflow.
 - `project.export` produces a readable, read-only document of one owner's workflow in `markdown` or `json`. It renders state, tasks, decisions, versions, classes and events without secrets; it is not the portable versioned archive, which remains a separate management operation.
-- `project.delete` performs the local purge atomically and keeps a content-free tombstone plus an idempotent receipt. Until an approval mechanism exists, the kernel requires `confirmation_id` to equal the target `workflow_id`, which forces the caller to name the destroyed workflow. The independent off-host deletion ledger, encrypted backups and the 30-day backup purge are outside this local slice and remain gates before real data.
+- `approval.issue` returns a pending approval that describes the action, its target and its scope, with a deadline of ten minutes. The kernel, not the caller, derives what is approved: the payload is empty and the target comes from the envelope and the stored workflow.
+- `project.delete` performs the local purge atomically and keeps a content-free tombstone, the consumed approval and an idempotent receipt. Its `confirmation_id` is the `approval_id` returned by `approval.issue`; an approval is bound to one owner, one workflow and one revision, is refused once the workflow changed or the deadline passed, and authorizes exactly one deletion. The independent off-host deletion ledger, encrypted backups and the 30-day backup purge are outside this local slice and remain gates before real data.

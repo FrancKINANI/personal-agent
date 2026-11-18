@@ -1842,9 +1842,16 @@
       ],
       "properties": {
         "confirmation_id": {
+          "description": "The `approval_id` returned by `approval.issue`; the target workflow and the reviewed revision stay on the command envelope.",
           "$ref": "#/$defs/Id"
         }
       }
+    },
+    "ApprovalIssueInput": {
+      "description": "Empty payload: the kernel derives the approved action, target and scope from the envelope and the stored workflow.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
     },
     "KernelCommand": {
       "type": "object",
@@ -1896,6 +1903,7 @@
             "task.complete",
             "task.cancel",
             "decision.record",
+            "approval.issue",
             "project.export",
             "project.delete"
           ]
@@ -2327,21 +2335,22 @@
                   "project.activate",
                   "project.pause",
                   "project.resume",
-                "project.complete",
-                "project.cancel",
-                "project.block",
-                "project.unblock",
-                "project.archive",
-                "task.add",
-                "task.update",
-                "task.ready",
-                "task.start",
-                "task.wait",
-                "task.complete",
-                "task.cancel",
-                "decision.record",
-                "project.delete"
-              ]
+                  "project.complete",
+                  "project.cancel",
+                  "project.block",
+                  "project.unblock",
+                  "project.archive",
+                  "task.add",
+                  "task.update",
+                  "task.ready",
+                  "task.start",
+                  "task.wait",
+                  "task.complete",
+                  "task.cancel",
+                  "decision.record",
+                  "approval.issue",
+                  "project.delete"
+                ]
               }
             },
             "required": [
@@ -2506,6 +2515,25 @@
                     ]
                   }
                 ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "approval.issue"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "input": {
+                "$ref": "#/$defs/ApprovalIssueInput"
               }
             }
           }

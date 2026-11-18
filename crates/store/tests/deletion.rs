@@ -82,6 +82,33 @@ fn populated(service: &ApplicationService<std::sync::Arc<SqliteStore>>) -> Strin
     workflow_id
 }
 
+/// Issue the owner confirmation a deletion consumes.
+fn approve(
+    service: &ApplicationService<std::sync::Arc<SqliteStore>>,
+    command_id: &str,
+    workflow_id: &str,
+    expected_revision: i64,
+) -> String {
+    let result = service
+        .execute(
+            &serde_json::from_value(json!({
+                "command_version": "1.0",
+                "command_id": command_id,
+                "request_id": format!("req-{command_id}"),
+                "principal_id": "owner-0001",
+                "operation": "approval.issue",
+                "workflow_id": workflow_id,
+                "expected_revision": expected_revision,
+                "input": {},
+                "source_refs": [],
+                "trace_id": format!("trace-{command_id}")
+            }))
+            .expect("approval command"),
+        )
+        .expect("issue approval");
+    result.approval.expect("approval").approval_id
+}
+
 fn list_command(command_id: &str) -> KernelCommand {
     serde_json::from_value(json!({
         "command_version": "1.0",
@@ -110,13 +137,14 @@ fn delete_purges_children_and_keeps_a_minimal_tombstone() {
     let service = ApplicationService::new(store);
     let workflow_id = populated(&service);
 
+    let approval = approve(&service, "cmd-approve", &workflow_id, 3);
     let deleted = service
         .execute(&delete_command(
             "cmd-4",
             "owner-0001",
             &workflow_id,
             3,
-            &workflow_id,
+            &approval,
         ))
         .expect("delete");
     assert!(!deleted.replayed);
@@ -151,6 +179,21 @@ fn delete_purges_children_and_keeps_a_minimal_tombstone() {
     assert_eq!(count("workflow_event"), 0);
     assert_eq!(count("command_log"), 1, "only the deletion receipt remains");
     assert_eq!(count("deletion_tombstone"), 1);
+    // The confirmation outlives the purge as evidence; it holds no business
+    // text, only the action, the target id and the scope fingerprint.
+    assert_eq!(count("approval"), 1);
+    let (approval_status, summary): (String, String) = conn
+        .query_row(
+            "SELECT status, parameters_summary FROM approval",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("approval row");
+    assert_eq!(approval_status, "consumed");
+    assert!(
+        !summary.contains("Alpha") && !summary.contains("Chart the accounts"),
+        "the approval summary keeps no business text"
+    );
     let (tomb_workflow, tomb_command, tomb_revision, text): (String, String, i64, String) = conn
         .query_row(
             "SELECT workflow_id, command_id, final_revision, \
@@ -178,7 +221,8 @@ fn delete_purges_children_and_keeps_a_minimal_tombstone() {
 fn replay_returns_the_same_receipt_and_conflicts_on_new_content() {
     let h = harness();
     let workflow_id = populated(&h.service);
-    let command = delete_command("cmd-4", "owner-0001", &workflow_id, 3, &workflow_id);
+    let approval = approve(&h.service, "cmd-approve", &workflow_id, 3);
+    let command = delete_command("cmd-4", "owner-0001", &workflow_id, 3, &approval);
 
     let first = receipt(h.service.execute(&command).expect("delete"));
     let replay = h.service.execute(&command).expect("replay");
@@ -188,14 +232,14 @@ fn replay_returns_the_same_receipt_and_conflicts_on_new_content() {
 
     // Same command id, different content. `source_refs` participates in the
     // fingerprint, so it changes the request without breaking deletion policy.
-    let mut conflicted = delete_command("cmd-4", "owner-0001", &workflow_id, 3, &workflow_id);
+    let mut conflicted = delete_command("cmd-4", "owner-0001", &workflow_id, 3, &approval);
     conflicted.source_refs = vec!["evt-other".into()];
     assert!(matches!(
         h.service.execute(&conflicted),
         Err(KernelError::IdempotencyConflict)
     ));
 
-    let retry = delete_command("cmd-5", "owner-0001", &workflow_id, 3, &workflow_id);
+    let retry = delete_command("cmd-5", "owner-0001", &workflow_id, 3, &approval);
     assert!(matches!(
         h.service.execute(&retry),
         Err(KernelError::NotFound)
@@ -206,14 +250,15 @@ fn replay_returns_the_same_receipt_and_conflicts_on_new_content() {
 fn stale_revision_and_foreign_owner_delete_nothing() {
     let h = harness();
     let workflow_id = populated(&h.service);
+    let approval = approve(&h.service, "cmd-approve", &workflow_id, 3);
 
-    let stale = delete_command("cmd-4", "owner-0001", &workflow_id, 2, &workflow_id);
+    let stale = delete_command("cmd-4", "owner-0001", &workflow_id, 2, &approval);
     assert!(matches!(
         h.service.execute(&stale),
         Err(KernelError::RevisionConflict)
     ));
 
-    let foreign = delete_command("cmd-5", "owner-0002", &workflow_id, 3, &workflow_id);
+    let foreign = delete_command("cmd-5", "owner-0002", &workflow_id, 3, &approval);
     assert!(matches!(
         h.service.execute(&foreign),
         Err(KernelError::NotFound)
@@ -234,8 +279,9 @@ fn stale_revision_and_foreign_owner_delete_nothing() {
 fn agent_origin_and_wrong_confirmation_are_forbidden() {
     let h = harness();
     let workflow_id = populated(&h.service);
+    let approval = approve(&h.service, "cmd-approve", &workflow_id, 3);
 
-    let mut agent = delete_command("cmd-4", "owner-0001", &workflow_id, 3, &workflow_id);
+    let mut agent = delete_command("cmd-4", "owner-0001", &workflow_id, 3, &approval);
     agent.origin = Some(
         serde_json::from_value(json!({
             "actor_type": "agent",
@@ -311,13 +357,14 @@ fn delete_rejects_invalid_inputs() {
 fn deleted_workflow_cannot_be_exported() {
     let h = harness();
     let workflow_id = populated(&h.service);
+    let approval = approve(&h.service, "cmd-approve", &workflow_id, 3);
     h.service
         .execute(&delete_command(
             "cmd-4",
             "owner-0001",
             &workflow_id,
             3,
-            &workflow_id,
+            &approval,
         ))
         .expect("delete");
 
@@ -344,8 +391,9 @@ fn deleted_workflow_cannot_be_exported() {
 fn deletion_writes_no_project_deleted_event() {
     let h = harness();
     let workflow_id = populated(&h.service);
+    let approval = approve(&h.service, "cmd-approve", &workflow_id, 3);
     let before = h.store.count_events().expect("events");
-    assert_eq!(before, 3);
+    assert_eq!(before, 4, "three mutations plus the approval");
 
     h.service
         .execute(&delete_command(
@@ -353,7 +401,7 @@ fn deletion_writes_no_project_deleted_event() {
             "owner-0001",
             &workflow_id,
             3,
-            &workflow_id,
+            &approval,
         ))
         .expect("delete");
     assert_eq!(h.store.count_events().expect("events"), 0);

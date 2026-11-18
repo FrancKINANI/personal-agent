@@ -25,9 +25,11 @@ listed before its implementation tasks. The delivered order was foundation →
 implementation → tests, so the checkboxes record what exists, not a red-green
 sequence.
 
-**Status**: Create, read, list, revision-guarded updates and project/task
-transitions (including evidence-guarded `project.complete`) are implemented in
-the SQLite and PostgreSQL adapters. Other schema operations remain unsupported.
+**Status**: Create, read, list, revision-guarded updates, project/task
+transitions (including evidence-guarded `project.complete`),
+`decision.record`, `project.export`, `approval.issue` and `project.delete` are
+implemented in the SQLite and PostgreSQL adapters. Other schema operations
+remain unsupported.
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -176,6 +178,14 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T052 Implement `project.delete`: owner-only, revision-guarded, confirmation token, one-transaction purge of children/events/workflow/earlier journal rows, tombstone and minimal receipt with `event_id = NULL`.
 - [x] T053 Test the purge and tombstone content, receipt replay/conflict, stale revision, foreign owner, agent refusal, wrong confirmation, invalid input and the absence of a business event.
 
+## Phase 16: Owner-issued deletion approval
+
+- [x] T054 Add the `Approval` domain object (`approval_id`, scope fingerprint, target, consequences, deadline, status) and derive the deletion summary from the stored workflow.
+- [x] T055 Add the `approval` table and `command_log.approval_id` through migration `0005_approval`, without a foreign key to the workflow.
+- [x] T056 Implement `approval.issue`: owner-only, revision-guarded, pending approval plus `approval.issued` event, idempotent replay through the command log.
+- [x] T057 Consume the approval inside the `project.delete` transaction with one conditional update; keep the consumed row after the purge.
+- [x] T058 Test issuance, replay, single consumption, foreign workflow, stale revision, expiry, non-owner refusal and the old `confirmation_id` shortcut now being refused.
+
 ---
 
 ## Historical verification record
@@ -206,13 +216,13 @@ Refusal paths verified through the CLI: unknown `input` field and invalid
 JSON, unreadable file and a CLI/command operation mismatch → `invalid_envelope`;
 unknown `workflow_id` → `not_found`. All exit 1 and persist nothing.
 
-Current verification after T032 and T037-T053:
+Current verification after T032 and T037-T058:
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 57 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
-| `npm run check` (`tools/contract-check`) | 32 valid accepted, 50 invalid rejected, transition examples passed |
+| `cargo test --workspace` | 63 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `npm run check` (`tools/contract-check`) | 33 valid accepted, 55 invalid rejected, 41 allowed / 13 forbidden transitions |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `git diff --check` | clean |
 

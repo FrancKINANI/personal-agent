@@ -45,6 +45,14 @@ Field names and constraints mirror `contracts/core-contracts.schema.json`
 - **task.ready**, **task.start**, **task.wait**, **task.complete** and
   **task.cancel**: `task_id` and optional reason/note as defined by the
   canonical schema. Dependency guards are checked against current task state.
+- **decision.record**: `content` (1..10000). Every envelope `source_ref` must
+  resolve to a retained event or task of the same workflow.
+- **approval.issue**: empty object. The envelope must carry `workflow_id` and
+  `expected_revision`; the kernel derives the action, the target and the scope
+  from the stored workflow, so the caller cannot choose what it approves.
+- **project.export**: `format` (`markdown` or `json`).
+- **project.delete**: `confirmation_id`, the `approval_id` returned by
+  `approval.issue`.
 
 ## Workflow (persisted)
 
@@ -123,6 +131,34 @@ secrets or another workflow, and the read paths stay owner-scoped.
 The tombstone outlives the workflow and keeps no business text, task, decision
 or event. It is the durable trace of a deletion, not a business event.
 
+## Approval (persisted, no foreign key)
+
+| Field | Type | Rule |
+|---|---|---|
+| `approval_id` | id | primary key |
+| `principal_id` | id | the owner who may consume it |
+| `request_id` | id | the request that issued it |
+| `workflow_id` | id \| null | the target workflow; `NULL` for an action outside a workflow |
+| `action_id` | string | `project.delete` in this slice |
+| `action_fingerprint` | string | SHA-256 over `(principal_id, action_id, workflow_id, revision)` |
+| `capability_id` | string | `kernel`; nothing leaves the host |
+| `target` | object | the opaque target identifiers and the reviewed revision |
+| `parameters_summary` | string | counted scope for display: ids, revision, object counts; no business text |
+| `outbound_data_classes` | enum[] | empty in this profile |
+| `destination` | string \| null | `null` in this profile |
+| `impact_level` | enum | `I4` for irreversible local destruction |
+| `consequences` | string[] | what the owner accepts |
+| `reversibility` | string | why it cannot be undone locally |
+| `created_at` / `expires_at` | timestamp | RFC 3339 UTC; the deadline is `created_at` + 600 s |
+| `status` | enum | `pending`, `consumed` or `expired` |
+
+An approval is single-use. `approval.issue` inserts it as `pending` and appends
+an `approval.issued` event without bumping the workflow revision; the event is
+purged with the workflow. `project.delete` consumes it with one conditional
+update in the purge transaction, so a rolled-back attempt leaves it `pending`
+and a consumed row cannot authorize a second deletion. The row has no foreign
+key and survives the purge as content-free evidence.
+
 ## CommandLog (persisted)
 
 | Field | Type | Rule |
@@ -132,7 +168,8 @@ or event. It is the durable trace of a deletion, not a business event.
 | `workflow_id` | id \| null | resulting workflow |
 | `base_revision` | integer \| null | expected revision |
 | `new_revision` | integer \| null | resulting revision |
-| `event_id` | id \| null | resulting event |
+| `event_id` | id \| null | resulting event; `NULL` for deletion |
+| `approval_id` | id \| null | approval produced by `approval.issue` |
 
 ## State transition (this slice)
 
@@ -145,13 +182,21 @@ or event. It is the durable trace of a deletion, not a business event.
   revision and appends `decision.recorded` atomically. It requires
   `expected_revision`; its `source_refs` must resolve to a retained event or
   task in the same workflow.
-- `project.delete` is owner-only and revision-guarded. It purges tasks,
-  decisions, events, the workflow and its earlier command-log rows in one
-  transaction, then writes the tombstone and the deletion command-log row with
-  `event_id = NULL`. It writes no `project.deleted` event. `confirmation_id`
-  must equal the target `workflow_id` in this slice, pending an approval-issued
-  token. The independent off-host deletion ledger and the backup purge are not
-  part of this local profile.
+- `project.delete` is owner-only and revision-guarded. It first consumes the
+  `approval_id` named by `confirmation_id` with a single conditional update
+  (owner, action, workflow, scope fingerprint, `pending`, unexpired); zero rows
+  changed means `forbidden` and nothing is burnt. It then purges tasks,
+  decisions, events, the workflow and its earlier command-log rows in the same
+  transaction, and writes the tombstone plus the deletion command-log row with
+  `event_id = NULL`. It writes no `project.deleted` event. The consumed
+  approval row survives as content-free evidence of the confirmation. The
+  independent off-host deletion ledger and the backup purge are not part of this
+  local profile.
+- `approval.issue` is owner-only and revision-guarded: it loads the workflow,
+  compares `expected_revision`, inserts the pending approval and appends
+  `approval.issued` in one transaction, without changing workflow state. A
+  replay returns the stored approval with its original `event_id` and writes no
+  second event.
 - `project.activate`, `project.pause`, `project.resume`, `project.block`,
   `project.unblock`, `project.complete`, `project.cancel` and `project.archive`
   apply only their explicit state transitions and append a matching event in

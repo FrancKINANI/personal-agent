@@ -11,13 +11,13 @@ pub mod validation;
 
 pub use service::{
     ApplicationService, CommandAttribution, CommandResult, CreateRequest, DeleteRequest,
-    DeletionReceipt, ExportDocument, ListRequest, RecordDecisionRequest, TaskAddRequest,
-    TaskMutation, TaskMutationRequest, TransitionRequest, UpdateRequest,
+    DeletionReceipt, ExportDocument, IssueApprovalRequest, ListRequest, RecordDecisionRequest,
+    TaskAddRequest, TaskMutation, TaskMutationRequest, TransitionRequest, UpdateRequest,
 };
 
 pub use pad_domain as domain;
 
-use pad_domain::{KernelError, MutationOutcome, Task, Workflow, WorkflowEvent};
+use pad_domain::{Approval, KernelError, MutationOutcome, Task, Workflow, WorkflowEvent};
 
 #[derive(Debug, Clone)]
 pub struct TaskMutationOutcome {
@@ -33,6 +33,14 @@ pub struct DeletionOutcome {
     pub workflow_id: String,
     pub deleted_at: String,
     pub final_revision: i64,
+    pub replayed: bool,
+}
+
+/// Outcome of an applied or replayed approval issuance.
+#[derive(Debug, Clone)]
+pub struct ApprovalOutcome {
+    pub approval: Approval,
+    pub event_id: String,
     pub replayed: bool,
 }
 
@@ -53,6 +61,9 @@ pub trait Store: Send + Sync {
 
     /// Record an owner-confirmed decision on an existing workflow.
     fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError>;
+
+    /// Persist a kernel-issued approval, its event and its idempotency record.
+    fn issue_approval(&self, req: IssueApprovalRequest) -> Result<ApprovalOutcome, KernelError>;
 
     /// Purge an owner's workflow and return its minimal deletion receipt.
     fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError>;
@@ -105,6 +116,10 @@ impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
 
     fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError> {
         (**self).record_decision(req)
+    }
+
+    fn issue_approval(&self, req: IssueApprovalRequest) -> Result<ApprovalOutcome, KernelError> {
+        (**self).issue_approval(req)
     }
 
     fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError> {
