@@ -19,7 +19,9 @@ pad-app <operation> --db <path> [--command <file> | -] [--out <file>]
 - `--db` is the SQLite file. It is created on first use.
 - The command JSON is read from `--command <file>` or stdin (`-`).
 - `--out` receives the bytes of an `archive.create` result. Without it the
-  kernel's suggested file name is written in the current directory.
+  kernel's suggested name is written in the current directory; that name carries
+  a content digest, so two different archives never collide. An existing file at
+  an explicit `--out` path is replaced.
 - Exit code 0 means the command was applied or replayed; non-zero means it was
   refused.
 

@@ -23,13 +23,26 @@ const WORKFLOWS: &str = "workflows.json";
 const EVENTS: &str = "events.json";
 
 /// One produced archive, held in memory until the adapter stores it.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-written: the derived form prints every byte, dumping a whole
+/// instance of business text into any log or panic message.
+#[derive(Clone)]
 pub struct ArchiveDocument {
-    /// Suggested file name, derived from the creation instant.
+    /// Suggested file name: the creation instant plus a content digest.
     pub file_name: String,
     /// SHA-256 of the ZIP container, for the caller to record or compare.
     pub sha256: String,
     pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for ArchiveDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveDocument")
+            .field("file_name", &self.file_name)
+            .field("sha256", &self.sha256)
+            .field("bytes", &format_args!("{} bytes", self.bytes.len()))
+            .finish()
+    }
 }
 
 /// Wrap a consistent snapshot of one owner's history into an archive.
@@ -93,9 +106,17 @@ pub fn build(
     }
 
     let bytes = cursor.into_inner();
+    let sha256 = sha256_hex(&bytes);
     Ok(ArchiveDocument {
-        file_name: format!("pad-archive-{}.zip", stamp(created_at)),
-        sha256: sha256_hex(&bytes),
+        // The instant alone is not unique: two archives of the same second
+        // would share a name and the adapter would overwrite one. The suffix
+        // comes from the content, so only identical archives share a name.
+        file_name: format!(
+            "pad-archive-{}-{}.zip",
+            stamp(created_at),
+            &sha256["sha256:".len()..][..8]
+        ),
+        sha256,
         bytes,
     })
 }

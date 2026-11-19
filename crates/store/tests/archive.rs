@@ -7,7 +7,7 @@ use std::io::{Cursor, Read};
 
 use common::{Harness, create_command, harness};
 use pad_domain::{KernelCommand, KernelError, Workflow, WorkflowEvent};
-use pad_kernel::validation;
+use pad_kernel::{Store, validation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
@@ -208,4 +208,188 @@ fn archive_creation_is_owner_only_and_takes_no_target() {
         h.service.execute(&scoped),
         Err(KernelError::SchemaViolation(_))
     ));
+}
+
+#[test]
+fn archives_of_the_same_instant_with_different_content_get_distinct_file_names() {
+    let h = harness();
+    populated(&h, "owner-0001", "own");
+
+    let at = "2026-11-19T08:00:00.5Z";
+    let empty = pad_kernel::archive::build(&[], at).expect("empty archive");
+    let snapshots = h.store.snapshot("owner-0001").expect("snapshot");
+    let full = pad_kernel::archive::build(&snapshots, at).expect("full archive");
+
+    assert_ne!(
+        empty.bytes, full.bytes,
+        "the two archives hold different data"
+    );
+    assert_ne!(
+        empty.file_name, full.file_name,
+        "two archives of one instant must not share a name: the adapter would overwrite one"
+    );
+}
+
+#[test]
+fn the_debug_rendering_of_a_document_is_a_summary_not_a_byte_dump() {
+    let h = harness();
+    populated(&h, "owner-0001", "own");
+    let document = h
+        .service
+        .execute(&archive_command("cmd-9", "owner-0001"))
+        .expect("archive")
+        .archive
+        .expect("archive document");
+
+    let rendered = format!("{document:?}");
+    assert!(
+        rendered.len() < 300,
+        "debug rendering must not print every byte (got {} chars)",
+        rendered.len()
+    );
+    assert!(rendered.contains(&document.file_name));
+    assert!(rendered.contains(&document.sha256));
+}
+
+/// Entry names actually present in the container, in archive order.
+fn names(bytes: &[u8]) -> Vec<String> {
+    ZipArchive::new(Cursor::new(bytes))
+        .expect("zip container")
+        .file_names()
+        .map(|name| name.expect("entry name").to_string())
+        .collect()
+}
+
+/// Issue the owner confirmation a deletion consumes.
+fn approve(h: &Harness, command_id: &str, workflow_id: &str, expected_revision: i64) -> String {
+    let result = h
+        .service
+        .execute(
+            &serde_json::from_value(json!({
+                "command_version": "1.0",
+                "command_id": command_id,
+                "request_id": format!("req-{command_id}"),
+                "principal_id": "owner-0001",
+                "operation": "approval.issue",
+                "workflow_id": workflow_id,
+                "expected_revision": expected_revision,
+                "input": {},
+                "source_refs": [],
+                "trace_id": format!("trace-{command_id}")
+            }))
+            .expect("approval command"),
+        )
+        .expect("issue approval");
+    result.approval.expect("approval").approval_id
+}
+
+#[test]
+fn the_container_holds_exactly_the_entries_the_manifest_declares() {
+    let h = harness();
+    populated(&h, "owner-0001", "own");
+    let document = h
+        .service
+        .execute(&archive_command("cmd-9", "owner-0001"))
+        .expect("archive")
+        .archive
+        .expect("archive document");
+
+    let mut entries = names(&document.bytes);
+    entries.sort();
+    assert_eq!(
+        entries,
+        ["events.json", "manifest.json", "workflows.json"],
+        "an undeclared entry would carry data the manifest does not cover"
+    );
+
+    let manifest = manifest(&document.bytes);
+    let declared: Vec<&str> = manifest["files"]
+        .as_array()
+        .expect("file entries")
+        .iter()
+        .map(|file| file["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(
+        declared,
+        ["workflows.json", "events.json"],
+        "the manifest covers every entry except itself"
+    );
+}
+
+#[test]
+fn a_pending_approval_is_archived_as_history_but_never_as_approval_state() {
+    let h = harness();
+    let workflow_id = populated(&h, "owner-0001", "own");
+    let approval_id = approve(&h, "cmd-approve", &workflow_id, 3);
+
+    let document = h
+        .service
+        .execute(&archive_command("cmd-9", "owner-0001"))
+        .expect("archive")
+        .archive
+        .expect("archive document");
+
+    let events: Vec<WorkflowEvent> =
+        serde_json::from_slice(&entry(&document.bytes, "events.json")).expect("events");
+    let issued = events
+        .iter()
+        .find(|event| event.event_type == "approval.issued")
+        .expect("the issuance is part of the workflow history");
+    assert!(
+        issued.payload.to_string().contains(&approval_id),
+        "history keeps the approval it recorded"
+    );
+    assert!(
+        !names(&document.bytes)
+            .iter()
+            .any(|name| name.contains("approval")),
+        "no approval record file: a restore must not find a usable confirmation"
+    );
+}
+
+#[test]
+fn a_purged_workflow_and_its_tombstone_stay_out_of_the_archive() {
+    let h = harness();
+    let doomed = populated(&h, "owner-0001", "doomed");
+    let survivor = populated(&h, "owner-0001", "survivor");
+    let approval_id = approve(&h, "cmd-approve", &doomed, 3);
+    h.service
+        .execute(
+            &serde_json::from_value(json!({
+                "command_version": "1.0",
+                "command_id": "cmd-delete",
+                "request_id": "req-delete",
+                "principal_id": "owner-0001",
+                "operation": "project.delete",
+                "workflow_id": doomed,
+                "expected_revision": 3,
+                "input": { "confirmation_id": approval_id },
+                "source_refs": [],
+                "trace_id": "trace-delete"
+            }))
+            .expect("delete command"),
+        )
+        .expect("delete");
+
+    let document = h
+        .service
+        .execute(&archive_command("cmd-9", "owner-0001"))
+        .expect("archive")
+        .archive
+        .expect("archive document");
+
+    let workflows: Vec<Workflow> =
+        serde_json::from_slice(&entry(&document.bytes, "workflows.json")).expect("workflows");
+    assert_eq!(workflows.len(), 1);
+    assert_eq!(workflows[0].workflow_id, survivor);
+
+    let events: Vec<WorkflowEvent> =
+        serde_json::from_slice(&entry(&document.bytes, "events.json")).expect("events");
+    assert!(events.iter().all(|event| event.workflow_id == survivor));
+    assert!(
+        !names(&document.bytes)
+            .iter()
+            .any(|name| name.contains("tombstone") || name.contains("approval")),
+        "deletion evidence is the ledger's job, not the archive's"
+    );
 }

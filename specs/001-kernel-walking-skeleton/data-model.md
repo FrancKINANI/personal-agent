@@ -137,8 +137,11 @@ where the file lands and never parses it.
 The kernel validates its own manifest against the canonical contract before
 writing, so no archive is produced that the same contract would reject. Reading
 happens in one snapshot transaction, so an event is never recorded without the
-state it belongs to. No approval, tombstone, command-log row, secret or foreign
-workflow is included; the archive is plaintext and has no import yet.
+state it belongs to. There is no approval record, tombstone, command-log row,
+secret or foreign workflow. `events.json` is the workflow history verbatim, so an
+`approval.issued` event archived while its approval was pending still carries
+that approval's identifier and scope: the archive holds history, never a pending
+approval a restore could consume. The archive is plaintext and has no import yet.
 
 ## DeletionTombstone (persisted, no foreign key)
 
