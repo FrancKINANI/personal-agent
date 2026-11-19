@@ -53,6 +53,9 @@ Field names and constraints mirror `contracts/core-contracts.schema.json`
 - **project.export**: `format` (`markdown` or `json`).
 - **project.delete**: `confirmation_id`, the `approval_id` returned by
   `approval.issue`.
+- **archive.create**: empty object. The envelope carries neither
+  `workflow_id` nor `expected_revision`: an archive always covers the whole
+  owner's instance.
 
 ## Workflow (persisted)
 
@@ -118,6 +121,24 @@ proposal alone is not a decision.
 tables and lists. Both include the workflow state, tasks, decisions, revision,
 data class and the workflow's events. The export never includes sessions,
 secrets or another workflow, and the read paths stay owner-scoped.
+
+## Portable archive (produced, not persisted)
+
+`archive.create` renders the owner's whole instance as a ZIP container built in
+memory. The kernel returns the bytes and their SHA-256; the adapter decides
+where the file lands and never parses it.
+
+| Entry | Content |
+|---|---|
+| `manifest.json` | `ArchiveManifest`: `archive_version` `"1.0"`, `created_at`, `producer`, record counts, `maximum_data_class` (`D0` for an empty instance), and one `{path, sha256, bytes}` entry per file |
+| `workflows.json` | `WorkflowState[]` — state, tasks and decisions — for every workflow of the owner |
+| `events.json` | `WorkflowEvent[]` for those workflows, in `(workflow_id, sequence)` order |
+
+The kernel validates its own manifest against the canonical contract before
+writing, so no archive is produced that the same contract would reject. Reading
+happens in one snapshot transaction, so an event is never recorded without the
+state it belongs to. No approval, tombstone, command-log row, secret or foreign
+workflow is included; the archive is plaintext and has no import yet.
 
 ## DeletionTombstone (persisted, no foreign key)
 
@@ -197,6 +218,10 @@ key and survives the purge as content-free evidence.
   `approval.issued` in one transaction, without changing workflow state. A
   replay returns the stored approval with its original `event_id` and writes no
   second event.
+- `archive.create` reads one snapshot of the owner's workflows and events and
+  builds the archive in memory. It changes no row, appends no event and writes
+  no command-log row, so its `command_id` carries no idempotency: two calls
+  produce two archives, each with its own digest.
 - `project.activate`, `project.pause`, `project.resume`, `project.block`,
   `project.unblock`, `project.complete`, `project.cancel` and `project.archive`
   apply only their explicit state transitions and append a matching event in

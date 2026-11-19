@@ -9,7 +9,7 @@ invalid examples for every schema.
 
 | Path | Meaning |
 |---|---|
-| `valid/` | Instances that must validate, each matching exactly one root document of the `oneOf` in [`../core-contracts.schema.json`](../core-contracts.schema.json) (32 current examples). |
+| `valid/` | Instances that must validate, each matching exactly one root document of the `oneOf` in [`../core-contracts.schema.json`](../core-contracts.schema.json) (35 current examples). |
 | `invalid/` | Instances that must be rejected, each for the specific reason declared in `cases.json`. |
 | `cases.json` | Declares, per invalid example, the root branch it targets (`def`) and the error that must be reported (`expect`: `instancePath` + JSON Schema `keyword`). |
 | `../state-transitions.json` | Machine-readable allowed edges for project, task and module activation lifecycles. |

@@ -11,7 +11,7 @@ use pad_domain::{
 use pad_kernel::{
     ApprovalOutcome, CreateRequest, DeleteRequest, DeletionOutcome, IssueApprovalRequest,
     ListRequest, RecordDecisionRequest, Store, TaskAddRequest, TaskMutation, TaskMutationOutcome,
-    TaskMutationRequest, TransitionRequest, UpdateRequest,
+    TaskMutationRequest, TransitionRequest, UpdateRequest, WorkflowSnapshot,
 };
 use postgres::types::ToSql;
 use postgres::{Client, GenericClient, NoTls, Row, Transaction};
@@ -1529,35 +1529,41 @@ impl Store for PostgresStore {
         if !owned {
             return Ok(None);
         }
-        let events = tx
+        let events = load_events(&mut tx, workflow_id)?;
+        tx.commit().map_err(storage)?;
+        Ok(Some(events))
+    }
+
+    fn snapshot(&self, owner_id: &str) -> Result<Vec<WorkflowSnapshot>, KernelError> {
+        let mut client = self.lock()?;
+        let mut tx = client.transaction().map_err(storage)?;
+        tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .map_err(storage)?;
+        let ids: Vec<String> = tx
             .query(
-                "SELECT event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
-                        command_id, occurred_at, payload \
-                 FROM workflow_event WHERE workflow_id=$1 ORDER BY sequence",
-                p![workflow_id],
+                "SELECT workflow_id FROM workflow WHERE owner_id=$1 ORDER BY workflow_id",
+                p![owner_id],
             )
             .map_err(storage)?
             .iter()
-            .map(|row| {
-                let actor_type: String = row.get(4);
-                Ok(WorkflowEvent {
-                    event_id: row.get(0),
-                    workflow_id: row.get(1),
-                    sequence: row.get(2),
-                    event_type: row.get(3),
-                    actor_type: ActorType::from_wire(&actor_type).ok_or_else(|| {
-                        internal(format!("unknown actor type in store: {actor_type}"))
-                    })?,
-                    actor_ref: row.get(5),
-                    command_id: row.get(6),
-                    occurred_at: row.get(7),
-                    payload: serde_json::from_str(&row.get::<_, String>(8))
-                        .map_err(|error| internal(format!("event payload parse: {error}")))?,
-                })
-            })
-            .collect::<Result<Vec<_>, KernelError>>()?;
+            .map(|row| row.get(0))
+            .collect();
+        let mut snapshots = Vec::with_capacity(ids.len());
+        for id in ids {
+            let row = tx
+                .query_one(
+                    "SELECT workflow_id, owner_id, title, objective, completion_criteria, \
+                     status, maximum_data_class, revision, created_at, updated_at FROM workflow \
+                     WHERE workflow_id=$1 AND owner_id=$2",
+                    p![id, owner_id],
+                )
+                .map_err(storage)?;
+            let workflow = workflow_from_row(row, &mut tx)?;
+            let events = load_events(&mut tx, &id)?;
+            snapshots.push(WorkflowSnapshot { workflow, events });
+        }
         tx.commit().map_err(storage)?;
-        Ok(Some(events))
+        Ok(snapshots)
     }
 
     fn list_workflows(
@@ -1652,6 +1658,39 @@ fn replay_task_mutation(
         event_id,
         replayed: true,
     }))
+}
+
+fn load_events<C: GenericClient>(
+    client: &mut C,
+    workflow_id: &str,
+) -> Result<Vec<WorkflowEvent>, KernelError> {
+    client
+        .query(
+            "SELECT event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+                    command_id, occurred_at, payload \
+             FROM workflow_event WHERE workflow_id=$1 ORDER BY sequence",
+            p![workflow_id],
+        )
+        .map_err(storage)?
+        .iter()
+        .map(|row| {
+            let actor_type: String = row.get(4);
+            Ok(WorkflowEvent {
+                event_id: row.get(0),
+                workflow_id: row.get(1),
+                sequence: row.get(2),
+                event_type: row.get(3),
+                actor_type: ActorType::from_wire(&actor_type).ok_or_else(|| {
+                    internal(format!("unknown actor type in store: {actor_type}"))
+                })?,
+                actor_ref: row.get(5),
+                command_id: row.get(6),
+                occurred_at: row.get(7),
+                payload: serde_json::from_str(&row.get::<_, String>(8))
+                    .map_err(|error| internal(format!("event payload parse: {error}")))?,
+            })
+        })
+        .collect()
 }
 
 fn workflow_from_row(row: Row, tx: &mut Transaction<'_>) -> Result<Workflow, KernelError> {

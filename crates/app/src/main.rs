@@ -7,6 +7,7 @@
 //! 1 refused, 2 usage error.
 
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pad_domain::KernelCommand;
@@ -17,11 +18,14 @@ use std::sync::Arc;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: pad-app <operation> [--backend sqlite|postgres] [--db <path>] [--command <file> | -]\n\
+        "usage: pad-app <operation> [--backend sqlite|postgres] [--db <path>]\n\
+         \t[--command <file> | -] [--out <file>]\n\
          \n\
          Reads a KernelCommand JSON from --command <file> (or stdin with -),\n\
          validates it and applies it. Prints the result JSON to stdout.\n\
-         SQLite uses --db <path>. PostgreSQL uses the DATABASE_URL environment variable."
+         SQLite uses --db <path>. PostgreSQL uses the DATABASE_URL environment variable.\n\
+         --out writes the bytes of an `archive.create` result; the default is the\n\
+         file name the kernel chose, in the current directory."
     );
     ExitCode::from(2)
 }
@@ -31,6 +35,7 @@ struct Args {
     backend: String,
     db: Option<String>,
     command: Option<String>,
+    out: Option<String>,
 }
 
 fn parse_args() -> Result<Args, ExitCode> {
@@ -38,12 +43,14 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut db = None;
     let mut backend = "sqlite".to_string();
     let mut command = None;
+    let mut out = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--db" => db = it.next(),
             "--backend" => backend = it.next().unwrap_or_default(),
             "--command" => command = it.next(),
+            "--out" => out = it.next(),
             "-h" | "--help" => return Err(usage()),
             other if !other.starts_with('-') && operation.is_none() => {
                 operation = Some(other.to_string());
@@ -62,6 +69,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 backend,
                 db,
                 command,
+                out,
             })
         }
         (Some(operation), "postgres") if db.is_none() => Ok(Args {
@@ -69,6 +77,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             backend,
             db,
             command,
+            out,
         }),
         _ => Err(usage()),
     }
@@ -192,6 +201,34 @@ fn main() -> ExitCode {
     let service = ApplicationService::new(store);
     match service.execute(&command) {
         Ok(result) => {
+            // The archive is bytes, not JSON: it goes to `--out`, and stdout
+            // only carries its identity so a caller can record the digest.
+            let archive = match result.archive {
+                Some(document) => {
+                    let path = args
+                        .out
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(&document.file_name));
+                    if let Err(error) = std::fs::write(&path, &document.bytes) {
+                        let out = error_envelope(
+                            Some(&result.command_id),
+                            Some(&result.operation),
+                            "storage_unavailable",
+                            &format!("cannot write archive {}: {error}", path.display()),
+                            false,
+                        );
+                        println!("{out}");
+                        return ExitCode::from(1);
+                    }
+                    Some(json!({
+                        "file_name": document.file_name,
+                        "path": path.display().to_string(),
+                        "sha256": document.sha256,
+                        "bytes": document.bytes.len(),
+                    }))
+                }
+                None => None,
+            };
             let out = json!({
                 "status": result.status,
                 "command_id": result.command_id,
@@ -206,6 +243,7 @@ fn main() -> ExitCode {
                 "next_cursor": result.next_cursor,
                 "export": result.export,
                 "approval": result.approval,
+                "archive": archive,
                 "deletion": result.deletion,
             });
             println!("{out}");

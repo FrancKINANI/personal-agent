@@ -280,6 +280,14 @@ pub struct ProjectDeleteInput {
 #[serde(deny_unknown_fields)]
 pub struct ApprovalIssueInput {}
 
+/// The `archive.create` payload extracted after validation.
+///
+/// An archive always covers the whole owner's instance, so the caller has no
+/// scope to choose and the payload is empty.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveCreateInput {}
+
 /// Declared impact of an action, from local computation to a high-consequence
 /// external effect (see `ACTION_IMPACT_AND_APPROVAL.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -27,9 +27,9 @@ sequence.
 
 **Status**: Create, read, list, revision-guarded updates, project/task
 transitions (including evidence-guarded `project.complete`),
-`decision.record`, `project.export`, `approval.issue` and `project.delete` are
-implemented in the SQLite and PostgreSQL adapters. Other schema operations
-remain unsupported.
+`decision.record`, `project.export`, `approval.issue`, `project.delete` and
+`archive.create` are implemented in the SQLite and PostgreSQL adapters. Archive
+import is not implemented. Other schema operations remain unsupported.
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -186,6 +186,13 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T057 Consume the approval inside the `project.delete` transaction with one conditional update; keep the consumed row after the purge.
 - [x] T058 Test issuance, replay, single consumption, foreign workflow, stale revision, expiry, non-owner refusal and the old `confirmation_id` shortcut now being refused.
 
+## Phase 17: Portable whole-instance archive
+
+- [x] T059 Define `ArchiveManifest` and `ArchiveFile` in the canonical contract, add `archive.create` with its empty payload and its no-target envelope branch, and cover it with valid and invalid examples.
+- [x] T060 Add `Store::snapshot`, returning one owner's workflows and events from a single read transaction, and reuse the existing row mappings in both adapters.
+- [x] T061 Implement `archive.create`: owner-only, consistent snapshot, ZIP container with `manifest.json`, `workflows.json` and `events.json`, per-file SHA-256, manifest validated against its own contract before writing.
+- [x] T062 Expose the bytes through the CLI (`--out`, default file name) without putting them in stdout, and test manifest counts, digests, owner isolation, empty instance, agent refusal and envelope refusals.
+
 ---
 
 ## Historical verification record
@@ -221,8 +228,8 @@ Current verification after T032 and T037-T058:
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 63 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
-| `npm run check` (`tools/contract-check`) | 33 valid accepted, 55 invalid rejected, 41 allowed / 13 forbidden transitions |
+| `cargo test --workspace` | 66 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `npm run check` (`tools/contract-check`) | 35 valid accepted, 57 invalid rejected, 41 allowed / 13 forbidden transitions |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `git diff --check` | clean |
 

@@ -89,6 +89,14 @@
       "def": "KernelCommand",
       "expect": [{ "instancePath": "/input", "keyword": "additionalProperties" }]
     },
+    "KernelCommand.archive.create.input_not_empty.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/input", "keyword": "additionalProperties" }]
+    },
+    "KernelCommand.archive.create.workflow_id_present.json": {
+      "def": "KernelCommand",
+      "expect": [{ "instancePath": "/workflow_id", "keyword": "type" }]
+    },
     "KernelCommand.project.create.bad_data_class.json": {
       "def": "KernelCommand",
       "expect": [{ "instancePath": "/input/maximum_data_class", "keyword": "enum" }]

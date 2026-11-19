@@ -5,10 +5,12 @@
 //! principal, and delegates persistence to a [`Store`] it does not trust for
 //! policy.
 
+pub mod archive;
 pub mod export;
 pub mod service;
 pub mod validation;
 
+pub use archive::ArchiveDocument;
 pub use service::{
     ApplicationService, CommandAttribution, CommandResult, CreateRequest, DeleteRequest,
     DeletionReceipt, ExportDocument, IssueApprovalRequest, ListRequest, RecordDecisionRequest,
@@ -42,6 +44,13 @@ pub struct ApprovalOutcome {
     pub approval: Approval,
     pub event_id: String,
     pub replayed: bool,
+}
+
+/// One owner's workflow with its retained events, read from a single snapshot.
+#[derive(Debug, Clone)]
+pub struct WorkflowSnapshot {
+    pub workflow: Workflow,
+    pub events: Vec<WorkflowEvent>,
 }
 
 /// Trusted persistence-adapter boundary owned and defined by the kernel.
@@ -97,6 +106,13 @@ pub trait Store: Send + Sync {
         owner_id: &str,
         workflow_id: &str,
     ) -> Result<Option<Vec<WorkflowEvent>>, KernelError>;
+
+    /// Read an owner's complete retained history in one consistent snapshot.
+    ///
+    /// Used by the portable archive: every workflow and its events must come
+    /// from the same committed instant, or the archive would record an event
+    /// newer than the state it belongs to.
+    fn snapshot(&self, owner_id: &str) -> Result<Vec<WorkflowSnapshot>, KernelError>;
 }
 
 /// Let a shared handle be used wherever a store is expected, so tests and the
@@ -155,5 +171,9 @@ impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
         workflow_id: &str,
     ) -> Result<Option<Vec<WorkflowEvent>>, KernelError> {
         (**self).list_events(owner_id, workflow_id)
+    }
+
+    fn snapshot(&self, owner_id: &str) -> Result<Vec<WorkflowSnapshot>, KernelError> {
+        (**self).snapshot(owner_id)
     }
 }

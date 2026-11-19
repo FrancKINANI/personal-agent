@@ -12,7 +12,7 @@ use pad_domain::{
 use pad_kernel::{
     ApprovalOutcome, CreateRequest, DeleteRequest, DeletionOutcome, IssueApprovalRequest,
     ListRequest, RecordDecisionRequest, Store, TaskAddRequest, TaskMutation, TaskMutationOutcome,
-    TaskMutationRequest, TransitionRequest, UpdateRequest,
+    TaskMutationRequest, TransitionRequest, UpdateRequest, WorkflowSnapshot,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -507,6 +507,116 @@ fn load_decisions(conn: &Connection, workflow_id: &str) -> Result<Vec<Decision>,
                     created_at,
                     source_refs: serde_json::from_str(&source_refs)
                         .map_err(|e| internal(format!("decision sources parse: {e}")))?,
+                })
+            },
+        )
+        .collect()
+}
+
+fn load_workflow(
+    conn: &Connection,
+    owner_id: &str,
+    workflow_id: &str,
+) -> Result<Option<Workflow>, KernelError> {
+    let raw = conn
+        .query_row(
+            "SELECT workflow_id, owner_id, title, objective, completion_criteria, \
+                    status, maximum_data_class, revision, created_at, updated_at \
+             FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
+            params![workflow_id, owner_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage)?;
+
+    let Some((id, owner, title, objective, criteria, status, class, revision, created, updated)) =
+        raw
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(Workflow {
+        workflow_id: id.clone(),
+        owner_id: owner,
+        title,
+        objective,
+        completion_criteria: serde_json::from_str(&criteria)
+            .map_err(|e| internal(format!("criteria parse: {e}")))?,
+        status: status_parse(&status)?,
+        maximum_data_class: class_parse(&class)?,
+        revision,
+        created_at: created,
+        updated_at: updated,
+        tasks: load_tasks(conn, &id)?,
+        decisions: load_decisions(conn, &id)?,
+        source_refs: Vec::new(),
+    }))
+}
+
+fn load_events(conn: &Connection, workflow_id: &str) -> Result<Vec<WorkflowEvent>, KernelError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+                    command_id, occurred_at, payload \
+             FROM workflow_event WHERE workflow_id = ?1 ORDER BY sequence",
+        )
+        .map_err(storage)?;
+    let rows = statement
+        .query_map(params![workflow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })
+        .map_err(storage)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(storage)?
+        .into_iter()
+        .map(
+            |(
+                event_id,
+                workflow_id,
+                sequence,
+                event_type,
+                actor_type,
+                actor_ref,
+                command_id,
+                occurred_at,
+                payload,
+            )| {
+                Ok(WorkflowEvent {
+                    event_id,
+                    workflow_id,
+                    sequence,
+                    event_type,
+                    actor_type: ActorType::from_wire(&actor_type).ok_or_else(|| {
+                        internal(format!("unknown actor type in store: {actor_type}"))
+                    })?,
+                    actor_ref,
+                    command_id,
+                    occurred_at,
+                    payload: serde_json::from_str(&payload)
+                        .map_err(|error| internal(format!("event payload parse: {error}")))?,
                 })
             },
         )
@@ -1883,67 +1993,36 @@ impl Store for SqliteStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(storage)?;
-        let raw = tx
-            .query_row(
-                "SELECT workflow_id, owner_id, title, objective, completion_criteria, \
-                        status, maximum_data_class, revision, created_at, updated_at \
-                 FROM workflow WHERE workflow_id = ?1 AND owner_id = ?2",
-                params![workflow_id, owner_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(storage)?;
-
-        let Some((
-            id,
-            owner,
-            title,
-            objective,
-            criteria,
-            status,
-            class,
-            revision,
-            created,
-            updated,
-        )) = raw
-        else {
-            return Ok(None);
-        };
-
-        let completion_criteria: Vec<String> = serde_json::from_str(&criteria)
-            .map_err(|e| internal(format!("criteria parse: {e}")))?;
-        let tasks = load_tasks(&tx, &id)?;
-        let decisions = load_decisions(&tx, &id)?;
+        let workflow = load_workflow(&tx, owner_id, workflow_id)?;
         tx.commit().map_err(storage)?;
+        Ok(workflow)
+    }
 
-        Ok(Some(Workflow {
-            workflow_id: id,
-            owner_id: owner,
-            title,
-            objective,
-            completion_criteria,
-            status: status_parse(&status)?,
-            maximum_data_class: class_parse(&class)?,
-            revision,
-            created_at: created,
-            updated_at: updated,
-            tasks,
-            decisions,
-            source_refs: Vec::new(),
-        }))
+    fn snapshot(&self, owner_id: &str) -> Result<Vec<WorkflowSnapshot>, KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(storage)?;
+        let ids: Vec<String> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT workflow_id FROM workflow WHERE owner_id = ?1 ORDER BY workflow_id",
+                )
+                .map_err(storage)?;
+            let rows = statement
+                .query_map(params![owner_id], |row| row.get::<_, String>(0))
+                .map_err(storage)?;
+            rows.collect::<Result<_, _>>().map_err(storage)?
+        };
+        let mut snapshots = Vec::with_capacity(ids.len());
+        for id in ids {
+            let workflow = load_workflow(&tx, owner_id, &id)?
+                .ok_or_else(|| internal("workflow disappeared inside one snapshot"))?;
+            let events = load_events(&tx, &id)?;
+            snapshots.push(WorkflowSnapshot { workflow, events });
+        }
+        tx.commit().map_err(storage)?;
+        Ok(snapshots)
     }
 
     fn list_events(
@@ -1963,61 +2042,7 @@ impl Store for SqliteStore {
         if !owned {
             return Ok(None);
         }
-        let mut statement = conn
-            .prepare(
-                "SELECT event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
-                        command_id, occurred_at, payload \
-                 FROM workflow_event WHERE workflow_id = ?1 ORDER BY sequence",
-            )
-            .map_err(storage)?;
-        let rows = statement
-            .query_map(params![workflow_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                ))
-            })
-            .map_err(storage)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(storage)?
-            .into_iter()
-            .map(
-                |(
-                    event_id,
-                    workflow_id,
-                    sequence,
-                    event_type,
-                    actor_type,
-                    actor_ref,
-                    command_id,
-                    occurred_at,
-                    payload,
-                )| {
-                    Ok(WorkflowEvent {
-                        event_id,
-                        workflow_id,
-                        sequence,
-                        event_type,
-                        actor_type: ActorType::from_wire(&actor_type).ok_or_else(|| {
-                            internal(format!("unknown actor type in store: {actor_type}"))
-                        })?,
-                        actor_ref,
-                        command_id,
-                        occurred_at,
-                        payload: serde_json::from_str(&payload)
-                            .map_err(|error| internal(format!("event payload parse: {error}")))?,
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>, KernelError>>()
-            .map(Some)
+        load_events(&conn, workflow_id).map(Some)
     }
 
     fn list_workflows(

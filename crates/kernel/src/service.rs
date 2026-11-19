@@ -1,15 +1,16 @@
 //! Application services: the kernel's command path.
 
 use pad_domain::{
-    ActorType, Approval, ApprovalIssueInput, ApprovalStatus, COMMAND_VERSION, DELETION_ACTION,
-    DataClass, DecisionRecordInput, ExportFormat, ImpactLevel, KernelCommand, KernelError,
-    MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectDeleteInput,
+    ActorType, Approval, ApprovalIssueInput, ApprovalStatus, ArchiveCreateInput, COMMAND_VERSION,
+    DELETION_ACTION, DataClass, DecisionRecordInput, ExportFormat, ImpactLevel, KernelCommand,
+    KernelError, MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectDeleteInput,
     ProjectExportInput, ProjectListInput, ProjectStatus, ProjectTransitionInput,
     ProjectUpdateChanges, ProjectUpdateInput, Task, TaskActionInput, TaskAddInput, TaskStatus,
     TaskTransitionInput, TaskUpdateChanges, TaskUpdateInput, Workflow, approval_expires_at,
     approval_fingerprint, new_id, now_rfc3339,
 };
 
+use crate::archive::ArchiveDocument;
 use crate::export::render;
 use crate::validation;
 use crate::{Store, TaskMutationOutcome};
@@ -250,6 +251,7 @@ pub struct CommandResult {
     pub next_cursor: Option<String>,
     pub export: Option<ExportDocument>,
     pub approval: Option<Approval>,
+    pub archive: Option<ArchiveDocument>,
     pub deletion: Option<DeletionReceipt>,
 }
 
@@ -346,6 +348,7 @@ impl<S: Store> ApplicationService<S> {
             "project.export" => self.export_project(cmd),
             "project.delete" => self.delete_project(cmd),
             "approval.issue" => self.issue_approval(cmd),
+            "archive.create" => self.create_archive(cmd),
             "decision.record" => self.record_decision(cmd),
             "task.add" => self.add_task(cmd),
             "task.update" => self.update_task(cmd),
@@ -380,6 +383,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: None,
         }
@@ -432,6 +436,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: None,
         })
@@ -460,6 +465,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: None,
         })
@@ -506,6 +512,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: Some(ExportDocument {
                 format: input.format,
                 content,
@@ -612,6 +619,44 @@ impl<S: Store> ApplicationService<S> {
             next_cursor: None,
             export: None,
             approval: Some(outcome.approval),
+            archive: None,
+            deletion: None,
+        })
+    }
+
+    /// Build the portable archive of one owner's whole instance.
+    ///
+    /// This is a read: no event, no command-log row, no revision. The manifest
+    /// counts what is inside, and the file name carries the instant so two
+    /// archives never overwrite each other by accident.
+    fn create_archive(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
+        let _input: ArchiveCreateInput = serde_json::from_value(cmd.input.clone())
+            .map_err(|e| KernelError::SchemaViolation(format!("archive.create input: {e}")))?;
+        if cmd.actor_type() != ActorType::Owner {
+            return Err(KernelError::Forbidden(
+                "archive.create is an explicit owner action".into(),
+            ));
+        }
+
+        let snapshots = self.store.snapshot(&cmd.principal_id)?;
+        let created_at = now_rfc3339();
+        let archive = crate::archive::build(&snapshots, &created_at)?;
+
+        Ok(CommandResult {
+            status: "completed",
+            command_id: cmd.command_id.clone(),
+            operation: cmd.operation.clone(),
+            workflow_id: None,
+            new_revision: None,
+            event_id: None,
+            replayed: false,
+            state: None,
+            task: None,
+            workflows: None,
+            next_cursor: None,
+            export: None,
+            approval: None,
+            archive: Some(archive),
             deletion: None,
         })
     }
@@ -665,6 +710,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: Some(DeletionReceipt {
                 workflow_id: outcome.workflow_id,
@@ -700,6 +746,7 @@ impl<S: Store> ApplicationService<S> {
             next_cursor,
             export: None,
             approval: None,
+            archive: None,
             deletion: None,
         })
     }
@@ -753,6 +800,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: None,
         })
@@ -816,6 +864,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: None,
         })
@@ -860,6 +909,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: None,
         })
@@ -1071,6 +1121,7 @@ impl<S: Store> ApplicationService<S> {
             workflows: None,
             next_cursor: None,
             approval: None,
+            archive: None,
             export: None,
             deletion: None,
         })
