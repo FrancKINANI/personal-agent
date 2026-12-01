@@ -25,7 +25,8 @@ fn usage() -> ExitCode {
          validates it and applies it. Prints the result JSON to stdout.\n\
          SQLite uses --db <path>. PostgreSQL uses the DATABASE_URL environment variable.\n\
          --out writes the bytes of an `archive.create` result; the default is the\n\
-         file name the kernel chose, in the current directory."
+         file name the kernel chose, in the current directory.\n\
+         archive.inspect verifies one archive file and needs neither --db nor --command."
     );
     ExitCode::from(2)
 }
@@ -36,6 +37,7 @@ struct Args {
     db: Option<String>,
     command: Option<String>,
     out: Option<String>,
+    archive: Option<String>,
 }
 
 fn parse_args() -> Result<Args, ExitCode> {
@@ -44,6 +46,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut backend = "sqlite".to_string();
     let mut command = None;
     let mut out = None;
+    let mut archive = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -51,12 +54,28 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--backend" => backend = it.next().unwrap_or_default(),
             "--command" => command = it.next(),
             "--out" => out = it.next(),
+            "--archive" => archive = it.next(),
             "-h" | "--help" => return Err(usage()),
             other if !other.starts_with('-') && operation.is_none() => {
                 operation = Some(other.to_string());
             }
             _ => return Err(usage()),
         }
+    }
+    // Verification reads one file and touches no store, so it is the only mode
+    // that needs neither a database nor a command.
+    if operation.as_deref() == Some("archive.inspect") {
+        return match archive.as_ref() {
+            Some(path) if !path.trim().is_empty() => Ok(Args {
+                operation: "archive.inspect".to_string(),
+                backend,
+                db,
+                command,
+                out,
+                archive,
+            }),
+            _ => Err(usage()),
+        };
     }
     // An empty path would open a throwaway temporary database, so the command
     // would report success without persisting anything. Refuse it instead.
@@ -70,6 +89,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 db,
                 command,
                 out,
+                archive,
             })
         }
         (Some(operation), "postgres") if db.is_none() => Ok(Args {
@@ -78,6 +98,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             db,
             command,
             out,
+            archive,
         }),
         _ => Err(usage()),
     }
@@ -118,11 +139,56 @@ fn error_envelope(
     })
 }
 
+/// Verify one archive file. Reads bytes and reports; the store is never opened.
+fn inspect_archive(path: &str) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let out = error_envelope(
+                Some(""),
+                Some("archive.inspect"),
+                "dependency_unavailable",
+                &format!("cannot read {path}: {error}"),
+                false,
+            );
+            println!("{out}");
+            return ExitCode::from(1);
+        }
+    };
+    match pad_kernel::archive::inspect(&bytes) {
+        Ok(report) => {
+            println!(
+                "{}",
+                json!({
+                    "status": "verified",
+                    "operation": "archive.inspect",
+                    "archive": report,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let out = error_envelope(
+                Some(""),
+                Some("archive.inspect"),
+                error.code(),
+                &error.to_string(),
+                error.retryable(),
+            );
+            println!("{out}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
         Err(code) => return code,
     };
+    if args.operation == "archive.inspect" {
+        return inspect_archive(args.archive.as_deref().expect("validated by the parser"));
+    }
 
     let raw = match read_command(args.command.as_deref()) {
         Ok(v) => v,

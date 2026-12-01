@@ -5,28 +5,12 @@ mod common;
 
 use std::io::{Cursor, Read};
 
-use common::{Harness, create_command, harness};
-use pad_domain::{KernelCommand, KernelError, Workflow, WorkflowEvent};
+use common::{Harness, archive_command, create_with_history, harness};
+use pad_domain::{KernelError, Workflow, WorkflowEvent};
 use pad_kernel::{Store, validation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
-
-fn archive_command(command_id: &str, principal_id: &str) -> KernelCommand {
-    serde_json::from_value(json!({
-        "command_version": "1.0",
-        "command_id": command_id,
-        "request_id": format!("req-{command_id}"),
-        "principal_id": principal_id,
-        "operation": "archive.create",
-        "workflow_id": null,
-        "expected_revision": null,
-        "input": {},
-        "source_refs": [],
-        "trace_id": format!("trace-{command_id}")
-    }))
-    .expect("valid archive.create command")
-}
 
 /// Read one entry out of the produced container.
 fn entry(bytes: &[u8], name: &str) -> Vec<u8> {
@@ -45,55 +29,11 @@ fn sha256(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-/// Create a workflow with a task, a decision and several events.
-fn populated(h: &Harness, principal_id: &str, tag: &str) -> String {
-    let mut create = create_command(&format!("{tag}-1"), "Ledger");
-    create.principal_id = principal_id.to_string();
-    let workflow_id = h
-        .service
-        .execute(&create)
-        .expect("create")
-        .workflow_id
-        .expect("workflow id");
-
-    let task: KernelCommand = serde_json::from_value(json!({
-        "command_version": "1.0",
-        "command_id": format!("{tag}-2"),
-        "request_id": "req-2",
-        "principal_id": principal_id,
-        "operation": "task.add",
-        "workflow_id": workflow_id,
-        "expected_revision": 1,
-        "input": { "title": "Reconcile", "priority": "normal", "dependency_ids": [] },
-        "source_refs": [],
-        "trace_id": "trace-2"
-    }))
-    .expect("task command");
-    h.service.execute(&task).expect("add task");
-
-    let decision: KernelCommand = serde_json::from_value(json!({
-        "command_version": "1.0",
-        "command_id": format!("{tag}-3"),
-        "request_id": "req-3",
-        "principal_id": principal_id,
-        "operation": "decision.record",
-        "workflow_id": workflow_id,
-        "expected_revision": 2,
-        "input": { "content": "Keep the ledger exported weekly." },
-        "source_refs": [],
-        "trace_id": "trace-3"
-    }))
-    .expect("decision command");
-    h.service.execute(&decision).expect("record decision");
-
-    workflow_id
-}
-
 #[test]
 fn archive_carries_the_owner_history_and_a_verifiable_manifest() {
     let h = harness();
-    let workflow_id = populated(&h, "owner-0001", "own");
-    let foreign = populated(&h, "owner-0002", "other");
+    let workflow_id = create_with_history(&h, "own", "owner-0001");
+    let foreign = create_with_history(&h, "other", "owner-0002");
 
     let before = h.store.count_events().expect("events");
 
@@ -213,7 +153,7 @@ fn archive_creation_is_owner_only_and_takes_no_target() {
 #[test]
 fn archives_of_the_same_instant_with_different_content_get_distinct_file_names() {
     let h = harness();
-    populated(&h, "owner-0001", "own");
+    create_with_history(&h, "own", "owner-0001");
 
     let at = "2026-11-19T08:00:00.5Z";
     let empty = pad_kernel::archive::build(&[], at).expect("empty archive");
@@ -233,7 +173,7 @@ fn archives_of_the_same_instant_with_different_content_get_distinct_file_names()
 #[test]
 fn the_debug_rendering_of_a_document_is_a_summary_not_a_byte_dump() {
     let h = harness();
-    populated(&h, "owner-0001", "own");
+    create_with_history(&h, "own", "owner-0001");
     let document = h
         .service
         .execute(&archive_command("cmd-9", "owner-0001"))
@@ -286,7 +226,7 @@ fn approve(h: &Harness, command_id: &str, workflow_id: &str, expected_revision: 
 #[test]
 fn the_container_holds_exactly_the_entries_the_manifest_declares() {
     let h = harness();
-    populated(&h, "owner-0001", "own");
+    create_with_history(&h, "own", "owner-0001");
     let document = h
         .service
         .execute(&archive_command("cmd-9", "owner-0001"))
@@ -319,7 +259,7 @@ fn the_container_holds_exactly_the_entries_the_manifest_declares() {
 #[test]
 fn a_pending_approval_is_archived_as_history_but_never_as_approval_state() {
     let h = harness();
-    let workflow_id = populated(&h, "owner-0001", "own");
+    let workflow_id = create_with_history(&h, "own", "owner-0001");
     let approval_id = approve(&h, "cmd-approve", &workflow_id, 3);
 
     let document = h
@@ -350,8 +290,8 @@ fn a_pending_approval_is_archived_as_history_but_never_as_approval_state() {
 #[test]
 fn a_purged_workflow_and_its_tombstone_stay_out_of_the_archive() {
     let h = harness();
-    let doomed = populated(&h, "owner-0001", "doomed");
-    let survivor = populated(&h, "owner-0001", "survivor");
+    let doomed = create_with_history(&h, "doomed", "owner-0001");
+    let survivor = create_with_history(&h, "survivor", "owner-0001");
     let approval_id = approve(&h, "cmd-approve", &doomed, 3);
     h.service
         .execute(

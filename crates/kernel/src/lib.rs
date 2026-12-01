@@ -10,7 +10,7 @@ pub mod export;
 pub mod service;
 pub mod validation;
 
-pub use archive::ArchiveDocument;
+pub use archive::{ArchiveDocument, ArchiveInspection, VerifiedFile};
 pub use service::{
     ApplicationService, CommandAttribution, CommandResult, CreateRequest, DeleteRequest,
     DeletionReceipt, ExportDocument, IssueApprovalRequest, ListRequest, RecordDecisionRequest,

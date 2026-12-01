@@ -193,6 +193,12 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T061 Implement `archive.create`: owner-only, consistent snapshot, ZIP container with `manifest.json`, `workflows.json` and `events.json`, per-file SHA-256, manifest validated against its own contract before writing.
 - [x] T062 Expose the bytes through the CLI (`--out`, default file name) without putting them in stdout, and test manifest counts, digests, owner isolation, empty instance, agent refusal and envelope refusals.
 
+## Phase 18: Archive verification
+
+- [x] T063 Add `KernelError::ArchiveRejected` with the `archive_rejected` wire code, non-retryable, distinct from a malformed command.
+- [x] T064 Implement `pad_kernel::archive::inspect`, a pure function over the container bytes deriving every fact instead of trusting the manifest: contract and version, exact entry set once each, per-file size and SHA-256, canonical records, declared counts, event attachment and contiguous sequences, and a declared class never below the records. Report the container digest and size.
+- [x] T065 Expose `archive.inspect --archive <file>` in the CLI without `--db` or `--command`, exit 0 on verified and 1 on rejected, and test each invariant by mutation plus a real tampered, smuggled, lying and non-ZIP container.
+
 ---
 
 ## Historical verification record
@@ -232,6 +238,23 @@ Current verification after T032 and T037-T058:
 | `npm run check` (`tools/contract-check`) | 35 valid accepted, 57 invalid rejected, 41 allowed / 13 forbidden transitions |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `git diff --check` | clean |
+
+Current verification after T059-T065:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 84 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| contract check | 35 valid accepted, 57 invalid rejected, 41 allowed / 13 forbidden transitions |
+
+Archive verification was proven by mutation, not only by passing tests: seven
+deliberate defects (digest comparison, entry-set equality, per-record contract,
+counts, event attachment, sequence continuity, class ordering) each turned at
+least one test red. Four real containers exercise the CLI end to end: a valid
+one reports `verified` with the same digest as `sha256sum`; a tampered one, a
+smuggled entry, a lying data class and a non-ZIP file are each refused with the
+offending entry or field named, all with exit 1.
 
 ## Dependencies & Execution Order
 

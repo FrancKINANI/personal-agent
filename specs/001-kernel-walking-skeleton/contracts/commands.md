@@ -14,6 +14,7 @@ go to stderr and a non-zero exit status.
 
 ```
 pad-app <operation> --db <path> [--command <file> | -] [--out <file>]
+pad-app archive.inspect --archive <file>
 ```
 
 - `--db` is the SQLite file. It is created on first use.
@@ -22,6 +23,9 @@ pad-app <operation> --db <path> [--command <file> | -] [--out <file>]
   kernel's suggested name is written in the current directory; that name carries
   a content digest, so two different archives never collide. An existing file at
   an explicit `--out` path is replaced.
+- `archive.inspect` is the only mode that needs neither `--db` nor `--command`:
+  it reads one file and touches no store, because verification concerns bytes and
+  not recorded state.
 - Exit code 0 means the command was applied or replayed; non-zero means it was
   refused.
 
@@ -92,3 +96,37 @@ Normalized codes used in this slice: `invalid_envelope`, `schema_violation`,
   that is not a pending, unexpired approval of this workflow at this revision.
 - `archive.create` reads one consistent snapshot and writes no row or event; a
   repeated `command_id` therefore yields a new archive, not a replay.
+
+## Verifying an archive
+
+`archive.inspect` refuses to believe the manifest. It reports:
+
+```json
+{
+  "status": "verified",
+  "operation": "archive.inspect",
+  "archive": {
+    "sha256": "sha256:3e40a9d392408109b8de3759ae115197277ee6b892bd3c62c4cdd65820d5e203",
+    "bytes": 1743,
+    "archive_version": "1.0",
+    "created_at": "2026-12-01T17:40:30.620956742Z",
+    "producer": "pad-kernel/0.1.0",
+    "workflow_count": 1,
+    "task_count": 0,
+    "decision_count": 0,
+    "event_count": 1,
+    "maximum_data_class": "D2",
+    "files": [
+      { "path": "workflows.json", "bytes": 497, "sha256": "sha256:e8704cf925bb50702877a756d30465e24ff7c0a454076f70166656f042b7a867" },
+      { "path": "events.json", "bytes": 367, "sha256": "sha256:d9c4cc7d64b7f3695d61088eeb0ddb76ac937a12b885ddfc3ebbaf48c4a3a2b8" }
+    ]
+  }
+}
+```
+
+Exit code 0 means verified; 1 means rejected, with an `archive_rejected` error
+naming the offending entry, count, class, record or history defect. The
+`archive.sha256` field is the digest of the file itself and matches
+`sha256sum`; compare it with a value received out of band if the question is
+whether this is the expected archive rather than whether it is intact. A file at
+`--archive` that cannot be read is reported as `dependency_unavailable`.

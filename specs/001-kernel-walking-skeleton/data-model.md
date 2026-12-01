@@ -143,6 +143,25 @@ secret or foreign workflow. `events.json` is the workflow history verbatim, so a
 that approval's identifier and scope: the archive holds history, never a pending
 approval a restore could consume. The archive is plaintext and has no import yet.
 
+## Archive verification (computed, not persisted)
+
+`archive.inspect` reads one container from a filesystem and returns a report; the
+kernel keeps no state and opens no store. It derives every fact from the bytes:
+
+| Check | Refusal when |
+|---|---|
+| manifest contract | `manifest.json` is not an `ArchiveManifest`, or `archive_version` is not `1.0` |
+| entry set | the container holds an entry the manifest does not cover, a declared path is absent, or a path appears twice |
+| file integrity | a declared file's size or SHA-256 disagrees with the bytes |
+| record contract | a workflow or event is not a canonical document |
+| counts | a declared count differs from the records held |
+| history | an event names an absent workflow, or a workflow's sequences are not `1..n` |
+| data class | `maximum_data_class` ranks below the class of the records |
+
+The report carries the manifest facts, one verified entry per file, and the
+digest and size of the container. The digest matches `sha256sum`; it identifies
+the file but proves nothing about who produced it.
+
 ## DeletionTombstone (persisted, no foreign key)
 
 | Field | Type | Rule |

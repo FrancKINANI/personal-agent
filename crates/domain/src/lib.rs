@@ -740,6 +740,8 @@ pub enum KernelError {
     StorageUnavailable(String),
     #[error("not found")]
     NotFound,
+    #[error("archive rejected: {0}")]
+    ArchiveRejected(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -757,6 +759,7 @@ impl KernelError {
             KernelError::DependencyUnavailable(_) => "dependency_unavailable",
             KernelError::StorageUnavailable(_) => "storage_unavailable",
             KernelError::NotFound => "not_found",
+            KernelError::ArchiveRejected(_) => "archive_rejected",
             KernelError::Internal(_) => "internal_error",
         }
     }

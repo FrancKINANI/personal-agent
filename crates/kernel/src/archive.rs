@@ -7,9 +7,10 @@
 //! The archive is a *read*: it writes no event and no command-log row, so a
 //! repeated `command_id` produces a fresh archive rather than a stored result.
 
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 
 use pad_domain::{DataClass, KernelError, Workflow, WorkflowEvent};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 
@@ -43,6 +44,280 @@ impl std::fmt::Debug for ArchiveDocument {
             .field("bytes", &format_args!("{} bytes", self.bytes.len()))
             .finish()
     }
+}
+
+/// What a verified archive contains.
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchiveInspection {
+    /// Digest of the container file itself: the only value a sender can publish
+    /// out of band, and the only one a rebuilt archive cannot forge.
+    pub sha256: String,
+    /// Size of the container file.
+    pub bytes: u64,
+    pub archive_version: String,
+    pub created_at: String,
+    pub producer: String,
+    pub workflow_count: usize,
+    pub task_count: usize,
+    pub decision_count: usize,
+    pub event_count: usize,
+    pub maximum_data_class: DataClass,
+    pub files: Vec<VerifiedFile>,
+}
+
+/// One archive entry whose declared size and digest both matched the bytes.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedFile {
+    pub path: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+/// The manifest as read, after the contract accepted it.
+#[derive(Deserialize)]
+struct ManifestView {
+    archive_version: String,
+    created_at: String,
+    producer: String,
+    workflow_count: usize,
+    task_count: usize,
+    decision_count: usize,
+    event_count: usize,
+    maximum_data_class: DataClass,
+    files: Vec<ManifestFileView>,
+}
+
+#[derive(Deserialize)]
+struct ManifestFileView {
+    path: String,
+    sha256: String,
+    bytes: usize,
+}
+
+/// Verify a container and report what it holds.
+///
+/// The input is untrusted: every claim the manifest makes is checked against
+/// the bytes, so a container cannot describe data it does not carry. Verification
+/// happens before any caller writes or replays anything.
+pub fn inspect(bytes: &[u8]) -> Result<ArchiveInspection, KernelError> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| reject(format!("not a readable ZIP container: {error}")))?;
+    let mut entry_names: Vec<String> = Vec::new();
+    for name in zip.file_names() {
+        entry_names.push(
+            name.map_err(|error| reject(format!("cannot read an entry name: {error}")))?
+                .to_string(),
+        );
+    }
+
+    let manifest_json = read_entry(&mut zip, MANIFEST)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_json)
+        .map_err(|error| reject(format!("{MANIFEST} is not JSON: {error}")))?;
+    validation::validate_instance(&manifest)
+        .map_err(|error| reject(format!("{MANIFEST} violates its contract: {error}")))?;
+    let declared: ManifestView = serde_json::from_value(manifest)
+        .map_err(|error| reject(format!("{MANIFEST} cannot be read: {error}")))?;
+
+    check_entry_set(&entry_names, &declared.files)?;
+
+    let mut files = Vec::with_capacity(declared.files.len());
+    for entry in &declared.files {
+        let content = read_entry(&mut zip, &entry.path)?;
+        if content.len() != entry.bytes {
+            return Err(reject(format!(
+                "{} declares {} bytes, the container holds {}",
+                entry.path,
+                entry.bytes,
+                content.len()
+            )));
+        }
+        let digest = sha256_hex(&content);
+        if digest != entry.sha256 {
+            return Err(reject(format!(
+                "{} digest is {digest}, the manifest declares {}",
+                entry.path, entry.sha256
+            )));
+        }
+        files.push(VerifiedFile {
+            path: entry.path.clone(),
+            bytes: content.len(),
+            sha256: digest,
+        });
+    }
+
+    let workflows: Vec<Workflow> = serde_json::from_slice(&read_entry(&mut zip, WORKFLOWS)?)
+        .map_err(|error| reject(format!("{WORKFLOWS} is not a workflow array: {error}")))?;
+    let events: Vec<WorkflowEvent> = serde_json::from_slice(&read_entry(&mut zip, EVENTS)?)
+        .map_err(|error| reject(format!("{EVENTS} is not an event array: {error}")))?;
+
+    check_records(&workflows, &events)?;
+    check_counts(&declared, &workflows, &events)?;
+    check_history(&workflows, &events)?;
+    check_class(declared.maximum_data_class, &workflows)?;
+
+    Ok(ArchiveInspection {
+        sha256: sha256_hex(bytes),
+        bytes: bytes.len() as u64,
+        archive_version: declared.archive_version,
+        created_at: declared.created_at,
+        producer: declared.producer,
+        workflow_count: workflows.len(),
+        task_count: workflows.iter().map(|w| w.tasks.len()).sum(),
+        decision_count: workflows.iter().map(|w| w.decisions.len()).sum(),
+        event_count: events.len(),
+        maximum_data_class: declared.maximum_data_class,
+        files,
+    })
+}
+
+/// A class is a boundary, so it may be raised but never lowered: an archive that
+/// calls D2 content D1 would let an importer file it where D2 is not allowed.
+fn check_class(declared: DataClass, workflows: &[Workflow]) -> Result<(), KernelError> {
+    let actual = workflows
+        .iter()
+        .map(|workflow| workflow.maximum_data_class)
+        .max_by_key(|class| class.rank())
+        .unwrap_or(DataClass::D0);
+    if declared.rank() < actual.rank() {
+        return Err(reject(format!(
+            "maximum_data_class declares {declared:?}, the workflows hold {actual:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Every record must satisfy the canonical contract: the file is JSON that this
+/// kernel could re-read, and a value the schema rejects would poison the store
+/// the moment an import wrote it.
+fn check_records(workflows: &[Workflow], events: &[WorkflowEvent]) -> Result<(), KernelError> {
+    for workflow in workflows {
+        validate_record(WORKFLOWS, workflow)?;
+    }
+    for event in events {
+        validate_record(EVENTS, event)?;
+    }
+    Ok(())
+}
+
+fn validate_record<T: Serialize>(file: &str, record: &T) -> Result<(), KernelError> {
+    let value = serde_json::to_value(record)
+        .map_err(|error| reject(format!("{file} holds an unreadable record: {error}")))?;
+    validation::validate_instance(&value).map_err(|error| {
+        reject(format!(
+            "{file} holds a record the contract refuses: {error}"
+        ))
+    })
+}
+
+/// An archive must be restorable, which means its history stands on its own:
+/// every event belongs to an archived workflow, and each workflow's events are
+/// numbered 1..n with no hole and no repeat.
+fn check_history(workflows: &[Workflow], events: &[WorkflowEvent]) -> Result<(), KernelError> {
+    for event in events {
+        if !workflows.iter().any(|w| w.workflow_id == event.workflow_id) {
+            return Err(reject(format!(
+                "event {} references workflow {}, which the archive does not hold",
+                event.event_id, event.workflow_id
+            )));
+        }
+    }
+    for workflow in workflows {
+        let mut sequences: Vec<i64> = events
+            .iter()
+            .filter(|event| event.workflow_id == workflow.workflow_id)
+            .map(|event| event.sequence)
+            .collect();
+        sequences.sort_unstable();
+        if sequences
+            .iter()
+            .enumerate()
+            .any(|(index, sequence)| *sequence != index as i64 + 1)
+        {
+            return Err(reject(format!(
+                "workflow {} has a gap or a repeat in its event sequence",
+                workflow.workflow_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A count the manifest overstates or understates is a lie about the content:
+/// an importer sizing its work from it would be misled before reading a record.
+fn check_counts(
+    declared: &ManifestView,
+    workflows: &[Workflow],
+    events: &[WorkflowEvent],
+) -> Result<(), KernelError> {
+    let actual = [
+        ("workflow_count", declared.workflow_count, workflows.len()),
+        (
+            "task_count",
+            declared.task_count,
+            workflows.iter().map(|w| w.tasks.len()).sum(),
+        ),
+        (
+            "decision_count",
+            declared.decision_count,
+            workflows.iter().map(|w| w.decisions.len()).sum(),
+        ),
+        ("event_count", declared.event_count, events.len()),
+    ];
+    for (name, declared_count, actual_count) in actual {
+        if declared_count != actual_count {
+            return Err(reject(format!(
+                "{name} declares {declared_count}, the files hold {actual_count}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The manifest must describe the container exactly: an entry it omits is data
+/// no sum covers, and a path declared twice hides one of the two.
+///
+/// Kept separate from the byte reader because the writer crate refuses to
+/// produce a duplicate name, so only a synthetic list can exercise that case.
+fn check_entry_set(
+    entry_names: &[String],
+    declared: &[ManifestFileView],
+) -> Result<(), KernelError> {
+    for name in entry_names {
+        if entry_names.iter().filter(|other| *other == name).count() > 1 {
+            return Err(reject(format!("entry {name} appears more than once")));
+        }
+        if name != MANIFEST && !declared.iter().any(|file| &file.path == name) {
+            return Err(reject(format!(
+                "the container holds {name}, which the manifest does not cover"
+            )));
+        }
+    }
+    for file in declared {
+        if !entry_names.contains(&file.path) {
+            return Err(reject(format!(
+                "the manifest declares {}, which the container does not hold",
+                file.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_entry<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Result<Vec<u8>, KernelError> {
+    let mut file = zip
+        .by_name(name)
+        .map_err(|error| reject(format!("cannot read {name}: {error}")))?;
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)
+        .map_err(|error| reject(format!("cannot read {name}: {error}")))?;
+    Ok(content)
+}
+
+fn reject(reason: String) -> KernelError {
+    KernelError::ArchiveRejected(reason)
 }
 
 /// Wrap a consistent snapshot of one owner's history into an archive.
@@ -144,4 +419,53 @@ fn stamp(created_at: &str) -> String {
 
 fn archive_error(entry: &str, error: impl std::fmt::Display) -> KernelError {
     KernelError::Internal(format!("archive {entry}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ManifestFileView, check_entry_set};
+
+    fn file(path: &str) -> ManifestFileView {
+        ManifestFileView {
+            path: path.to_string(),
+            sha256: "sha256:0".into(),
+            bytes: 0,
+        }
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_manifest_covering_the_container_exactly_is_accepted() {
+        let declared = [file("events.json"), file("workflows.json")];
+        check_entry_set(
+            &names(&["manifest.json", "workflows.json", "events.json"]),
+            &declared,
+        )
+        .expect("exact set");
+    }
+
+    #[test]
+    fn a_declared_entry_written_twice_is_refused() {
+        let declared = [file("events.json")];
+        let outcome = check_entry_set(
+            &names(&["manifest.json", "events.json", "events.json"]),
+            &declared,
+        );
+        match outcome {
+            Err(crate::domain::KernelError::ArchiveRejected(reason)) => {
+                assert!(reason.contains("more than once"), "{reason}");
+            }
+            other => panic!("expected a duplicate refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_declared_entry_missing_from_the_container_is_refused() {
+        let declared = [file("events.json"), file("workflows.json")];
+        let outcome = check_entry_set(&names(&["manifest.json", "events.json"]), &declared);
+        assert!(outcome.is_err(), "the manifest would describe absent data");
+    }
 }
