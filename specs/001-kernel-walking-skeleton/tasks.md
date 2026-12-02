@@ -198,6 +198,8 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T063 Add `KernelError::ArchiveRejected` with the `archive_rejected` wire code, non-retryable, distinct from a malformed command.
 - [x] T064 Implement `pad_kernel::archive::inspect`, a pure function over the container bytes deriving every fact instead of trusting the manifest: contract and version, exact entry set once each, per-file size and SHA-256, canonical records, declared counts, event attachment and contiguous sequences, and a declared class never below the records. Report the container digest and size.
 - [x] T065 Expose `archive.inspect --archive <file>` in the CLI without `--db` or `--command`, exit 0 on verified and 1 on rejected, and test each invariant by mutation plus a real tampered, smuggled, lying and non-ZIP container.
+- [x] T066 Bound the archive reader and writer: refuse a container above 32 MiB, more than 8 entries, a manifest above 4 MiB and any record file above 8 MiB; check the entry count before reading names and read each file through a hard limit. Apply the same ceilings in `build`. Check the file size in the CLI before reading it.
+- [x] T067 Refuse a PostgreSQL target the adapter cannot protect: because it speaks no TLS, `PostgresStore::connect` rejects every non-loopback TCP host before opening a connection, and still accepts loopback and Unix-socket targets.
 
 ---
 
@@ -244,7 +246,7 @@ Current verification after T059-T065:
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 84 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo test --workspace` | 95 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | contract check | 35 valid accepted, 57 invalid rejected, 41 allowed / 13 forbidden transitions |
 
@@ -255,6 +257,14 @@ least one test red. Four real containers exercise the CLI end to end: a valid
 one reports `verified` with the same digest as `sha256sum`; a tampered one, a
 smuggled entry, a lying data class and a non-ZIP file are each refused with the
 offending entry or field named, all with exit 1.
+
+The resource bounds are proven the same way: removing the container check, the
+entry-count check, the manifest limit, the record limit, the writer's record
+check, or the one-byte read headroom each turns at least one test red. End to
+end, the CLI refuses a 33 MiB file and a 4 GiB sparse file in about 10 ms with
+`archive_rejected`, which shows the size is checked before the file is read.
+The PostgreSQL host guard is exercised with loopback, socket, remote and mixed
+targets; the remote string never reaches a connection attempt.
 
 ## Dependencies & Execution Order
 

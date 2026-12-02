@@ -19,6 +19,23 @@ use crate::{WorkflowSnapshot, validation};
 /// Layout version of the archive, independent from the contract version.
 pub const ARCHIVE_VERSION: &str = "1.0";
 
+/// The largest container the kernel will read or write.
+///
+/// The input of `inspect` is untrusted, so this ceiling is checked before the
+/// container is opened. `build` enforces the same value on its output: the
+/// kernel never hands out an archive its own reader would refuse.
+pub const MAX_CONTAINER_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The most entries a container may hold. A produced archive holds the manifest
+/// and two record files, so eight leaves room without inviting a name flood.
+pub const MAX_ENTRIES: usize = 8;
+
+/// The largest manifest the kernel will parse.
+pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// The largest single record file the kernel will parse.
+pub const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
+
 const MANIFEST: &str = "manifest.json";
 const WORKFLOWS: &str = "workflows.json";
 const EVENTS: &str = "events.json";
@@ -100,8 +117,15 @@ struct ManifestFileView {
 /// the bytes, so a container cannot describe data it does not carry. Verification
 /// happens before any caller writes or replays anything.
 pub fn inspect(bytes: &[u8]) -> Result<ArchiveInspection, KernelError> {
+    check_container_size(bytes.len())?;
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| reject(format!("not a readable ZIP container: {error}")))?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(reject(format!(
+            "the container holds {} entries, above the {MAX_ENTRIES}-entry limit",
+            zip.len()
+        )));
+    }
     let mut entry_names: Vec<String> = Vec::new();
     for name in zip.file_names() {
         entry_names.push(
@@ -110,7 +134,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ArchiveInspection, KernelError> {
         );
     }
 
-    let manifest_json = read_entry(&mut zip, MANIFEST)?;
+    let manifest_json = read_entry(&mut zip, MANIFEST, MAX_MANIFEST_BYTES)?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_json)
         .map_err(|error| reject(format!("{MANIFEST} is not JSON: {error}")))?;
     validation::validate_instance(&manifest)
@@ -122,7 +146,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ArchiveInspection, KernelError> {
 
     let mut files = Vec::with_capacity(declared.files.len());
     for entry in &declared.files {
-        let content = read_entry(&mut zip, &entry.path)?;
+        let content = read_entry(&mut zip, &entry.path, MAX_RECORD_BYTES)?;
         if content.len() != entry.bytes {
             return Err(reject(format!(
                 "{} declares {} bytes, the container holds {}",
@@ -145,10 +169,12 @@ pub fn inspect(bytes: &[u8]) -> Result<ArchiveInspection, KernelError> {
         });
     }
 
-    let workflows: Vec<Workflow> = serde_json::from_slice(&read_entry(&mut zip, WORKFLOWS)?)
-        .map_err(|error| reject(format!("{WORKFLOWS} is not a workflow array: {error}")))?;
-    let events: Vec<WorkflowEvent> = serde_json::from_slice(&read_entry(&mut zip, EVENTS)?)
-        .map_err(|error| reject(format!("{EVENTS} is not an event array: {error}")))?;
+    let workflows: Vec<Workflow> =
+        serde_json::from_slice(&read_entry(&mut zip, WORKFLOWS, MAX_RECORD_BYTES)?)
+            .map_err(|error| reject(format!("{WORKFLOWS} is not a workflow array: {error}")))?;
+    let events: Vec<WorkflowEvent> =
+        serde_json::from_slice(&read_entry(&mut zip, EVENTS, MAX_RECORD_BYTES)?)
+            .map_err(|error| reject(format!("{EVENTS} is not an event array: {error}")))?;
 
     check_records(&workflows, &events)?;
     check_counts(&declared, &workflows, &events)?;
@@ -306,14 +332,44 @@ fn check_entry_set(
 fn read_entry<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
+    limit: usize,
 ) -> Result<Vec<u8>, KernelError> {
     let mut file = zip
         .by_name(name)
         .map_err(|error| reject(format!("cannot read {name}: {error}")))?;
     let mut content = Vec::new();
-    file.read_to_end(&mut content)
+    (&mut file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut content)
         .map_err(|error| reject(format!("cannot read {name}: {error}")))?;
+    if content.len() > limit {
+        return Err(reject(format!(
+            "{name} is larger than the {limit}-byte limit"
+        )));
+    }
     Ok(content)
+}
+
+/// Refuse a container whose size alone would make the reader allocate without
+/// bound. Shared with `build` so the writer cannot produce a container its own
+/// reader refuses.
+fn check_container_size(len: usize) -> Result<(), KernelError> {
+    if len as u64 > MAX_CONTAINER_BYTES {
+        return Err(reject(format!(
+            "the container is {len} bytes, above the {MAX_CONTAINER_BYTES}-byte limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a record or manifest larger than the reader will parse.
+fn check_file_size(name: &str, len: usize, limit: usize) -> Result<(), KernelError> {
+    if len > limit {
+        return Err(reject(format!(
+            "{name} is {len} bytes, above the {limit}-byte limit"
+        )));
+    }
+    Ok(())
 }
 
 fn reject(reason: String) -> KernelError {
@@ -335,6 +391,8 @@ pub fn build(
         .map_err(|e| KernelError::Internal(format!("archive workflows serialization: {e}")))?;
     let events_json = serde_json::to_vec_pretty(&events)
         .map_err(|e| KernelError::Internal(format!("archive events serialization: {e}")))?;
+    check_file_size(WORKFLOWS, workflows_json.len(), MAX_RECORD_BYTES)?;
+    check_file_size(EVENTS, events_json.len(), MAX_RECORD_BYTES)?;
 
     let maximum_data_class = workflows
         .iter()
@@ -359,6 +417,7 @@ pub fn build(
 
     let manifest_json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| KernelError::Internal(format!("archive manifest serialization: {e}")))?;
+    check_file_size(MANIFEST, manifest_json.len(), MAX_MANIFEST_BYTES)?;
 
     let mut cursor = Cursor::new(Vec::new());
     {
@@ -381,6 +440,7 @@ pub fn build(
     }
 
     let bytes = cursor.into_inner();
+    check_container_size(bytes.len())?;
     let sha256 = sha256_hex(&bytes);
     Ok(ArchiveDocument {
         // The instant alone is not unique: two archives of the same second
@@ -467,5 +527,67 @@ mod tests {
         let declared = [file("events.json"), file("workflows.json")];
         let outcome = check_entry_set(&names(&["manifest.json", "events.json"]), &declared);
         assert!(outcome.is_err(), "the manifest would describe absent data");
+    }
+
+    #[test]
+    fn the_shared_container_guard_refuses_one_byte_over_the_limit() {
+        assert!(
+            super::check_container_size(super::MAX_CONTAINER_BYTES as usize).is_ok(),
+            "the limit itself is accepted"
+        );
+        match super::check_container_size(super::MAX_CONTAINER_BYTES as usize + 1) {
+            Err(crate::domain::KernelError::ArchiveRejected(reason)) => {
+                assert!(
+                    reason.contains(&super::MAX_CONTAINER_BYTES.to_string()),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a size refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_file_guard_refuses_one_byte_over_the_limit() {
+        let limit = super::MAX_RECORD_BYTES;
+        assert!(super::check_file_size("events.json", limit, limit).is_ok());
+        match super::check_file_size("events.json", limit + 1, limit) {
+            Err(crate::domain::KernelError::ArchiveRejected(reason)) => {
+                assert!(reason.contains(&limit.to_string()), "{reason}");
+            }
+            other => panic!("expected a size refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn building_an_archive_above_the_record_limit_is_refused() {
+        use pad_domain::{DataClass, ProjectStatus, Workflow};
+        let snapshot = crate::WorkflowSnapshot {
+            workflow: Workflow {
+                workflow_id: "wf-wide".into(),
+                owner_id: "owner-0001".into(),
+                title: "Wide record".into(),
+                objective: "x".repeat(super::MAX_RECORD_BYTES + 1),
+                completion_criteria: vec!["done".into()],
+                status: ProjectStatus::Draft,
+                maximum_data_class: DataClass::D0,
+                revision: 1,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                tasks: vec![],
+                decisions: vec![],
+                source_refs: vec![],
+            },
+            events: vec![],
+        };
+        match super::build(&[snapshot], "2026-01-01T00:00:00Z") {
+            Err(crate::domain::KernelError::ArchiveRejected(reason)) => {
+                assert!(reason.contains("workflows.json"), "{reason}");
+                assert!(
+                    reason.contains(&super::MAX_RECORD_BYTES.to_string()),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a writer refusal, got {other:?}"),
+        }
     }
 }

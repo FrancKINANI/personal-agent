@@ -187,6 +187,29 @@ fn storage(error: postgres::Error) -> KernelError {
     KernelError::StorageUnavailable(error.to_string())
 }
 
+/// The adapter speaks no TLS, so a remote database would carry the owner's data
+/// in the clear. Refuse such a target before any connection is attempted: the
+/// only safe targets are the loopback interface and a local Unix socket.
+fn refuse_unprotected_remote_host(connection_string: &str) -> Result<(), KernelError> {
+    let config: postgres::Config = connection_string.parse().map_err(|error| {
+        KernelError::Forbidden(format!("unreadable PostgreSQL connection string: {error}"))
+    })?;
+    for host in config.get_hosts() {
+        match host {
+            postgres::config::Host::Unix(_) => {}
+            postgres::config::Host::Tcp(name)
+                if name == "localhost" || name == "127.0.0.1" || name == "::1" => {}
+            postgres::config::Host::Tcp(name) => {
+                return Err(KernelError::Forbidden(format!(
+                    "the PostgreSQL adapter has no TLS and refuses the non-loopback host {name:?}; \
+                     use a local database, or add transport security before reaching it remotely"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn internal(message: impl Into<String>) -> KernelError {
     KernelError::Internal(message.into())
 }
@@ -485,6 +508,7 @@ impl PostgresStore {
     /// The connection string follows libpq/PostgreSQL conventions. PostgreSQL
     /// extensions are deployment-managed and are not installed automatically.
     pub fn connect(connection_string: &str) -> Result<Self, KernelError> {
+        refuse_unprotected_remote_host(connection_string)?;
         let mut client = Client::connect(connection_string, NoTls).map_err(storage)?;
         migrate(&mut client)?;
         Ok(Self {
@@ -1876,5 +1900,51 @@ mod tests {
         );
         let listed = service.execute(&list).expect("list workflows");
         assert_eq!(listed.workflows.expect("list result").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod host_guard_tests {
+    use super::refuse_unprotected_remote_host;
+
+    #[test]
+    fn a_loopback_or_socket_target_is_accepted() {
+        for target in [
+            "host=localhost user=pad",
+            "host=127.0.0.1 dbname=pad",
+            "postgres://pad@localhost:5432/pad",
+            "host=/var/run/postgresql dbname=pad",
+            "dbname=pad",
+        ] {
+            refuse_unprotected_remote_host(target)
+                .unwrap_or_else(|error| panic!("{target} should be accepted, got {error}"));
+        }
+    }
+
+    #[test]
+    fn a_remote_target_is_refused_before_any_connection() {
+        for target in [
+            "host=db.example.com dbname=pad",
+            "host=10.0.0.5 dbname=pad",
+            "postgres://pad@db.example.com/pad",
+        ] {
+            match refuse_unprotected_remote_host(target) {
+                Err(pad_domain::KernelError::Forbidden(reason)) => {
+                    assert!(reason.contains("no TLS"), "{reason}");
+                }
+                other => panic!("{target} should be refused, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn one_remote_host_poisons_a_multi_host_target() {
+        let target = "host=localhost,db.example.com dbname=pad";
+        match refuse_unprotected_remote_host(target) {
+            Err(pad_domain::KernelError::Forbidden(reason)) => {
+                assert!(reason.contains("db.example.com"), "{reason}");
+            }
+            other => panic!("a mixed target should be refused, got {other:?}"),
+        }
     }
 }

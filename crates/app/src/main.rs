@@ -141,8 +141,42 @@ fn error_envelope(
 
 /// Verify one archive file. Reads bytes and reports; the store is never opened.
 fn inspect_archive(path: &str) -> ExitCode {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    // The file is untrusted, so it is never read whole before a bound applies:
+    // the size is checked first, then the read itself stops one byte past the
+    // kernel's ceiling so a file that grows cannot outrun the check.
+    let limit = pad_kernel::archive::MAX_CONTAINER_BYTES;
+    let declared_len = std::fs::metadata(path).map(|meta| meta.len()).ok();
+    if let Some(len) = declared_len
+        && len > limit
+    {
+        let out = error_envelope(
+            Some(""),
+            Some("archive.inspect"),
+            "archive_rejected",
+            &format!("the container is {len} bytes, above the {limit}-byte limit"),
+            false,
+        );
+        println!("{out}");
+        return ExitCode::from(1);
+    }
+    let bytes = match std::fs::File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            match file.take(limit + 1).read_to_end(&mut bytes) {
+                Ok(_) => bytes,
+                Err(error) => {
+                    let out = error_envelope(
+                        Some(""),
+                        Some("archive.inspect"),
+                        "dependency_unavailable",
+                        &format!("cannot read {path}: {error}"),
+                        false,
+                    );
+                    println!("{out}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         Err(error) => {
             let out = error_envelope(
                 Some(""),
