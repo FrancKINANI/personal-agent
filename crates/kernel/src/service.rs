@@ -326,15 +326,60 @@ const PROJECT_TRANSITIONS: &[ProjectTransition] = &[
 /// Executes commands against a store. Holds no authoritative state itself.
 pub struct ApplicationService<S: Store> {
     store: S,
+    gate: Option<Gate>,
+}
+
+/// The credential a caller presents with every command, once authentication is
+/// configured. Kept beside the store rather than inside the command envelope:
+/// a command is caller data and must never be able to carry its own proof.
+struct Gate {
+    authority: std::sync::Arc<dyn crate::SessionAuthority>,
+    token: String,
+}
+
+/// Resolve the presented token and require it to prove the claimed principal.
+///
+/// This is deliberately not a bypassable `if`: once a gate is configured, every
+/// command is checked before its version, schema or payload is even read, so an
+/// unauthenticated caller learns nothing from a malformed command.
+fn assert_session(gate: &Gate, cmd: &KernelCommand) -> Result<(), KernelError> {
+    let proven = gate.authority.authenticate(&gate.token)?;
+    if proven != cmd.principal_id {
+        return Err(KernelError::Forbidden(format!(
+            "the session proves {proven}, the command claims {}",
+            cmd.principal_id
+        )));
+    }
+    Ok(())
 }
 
 impl<S: Store> ApplicationService<S> {
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self { store, gate: None }
+    }
+
+    /// Build a service that refuses any command whose principal the presented
+    /// token does not prove. The composition root uses this; in-process tests
+    /// use [`ApplicationService::new`] and exercise policy directly.
+    pub fn authenticated(
+        store: S,
+        authority: std::sync::Arc<dyn crate::SessionAuthority>,
+        token: impl Into<String>,
+    ) -> Self {
+        Self {
+            store,
+            gate: Some(Gate {
+                authority,
+                token: token.into(),
+            }),
+        }
     }
 
     /// Validate, authorize and dispatch one command.
     pub fn execute(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
+        if let Some(gate) = &self.gate {
+            assert_session(gate, cmd)?;
+        }
         if cmd.command_version != COMMAND_VERSION {
             return Err(KernelError::UnsupportedVersion(cmd.command_version.clone()));
         }
@@ -1179,6 +1224,54 @@ mod tests {
             "trace_id": "trace-1"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_configured_gate_refuses_an_unproven_principal() {
+        use crate::SessionAuthority;
+        use std::sync::Arc;
+
+        struct Only(&'static str);
+        impl SessionAuthority for Only {
+            fn authenticate(&self, token: &str) -> Result<String, KernelError> {
+                if token == "good" {
+                    Ok(self.0.to_string())
+                } else {
+                    Err(KernelError::Unauthenticated("unknown session".into()))
+                }
+            }
+        }
+
+        let gate = |token: &str| Gate {
+            authority: Arc::new(Only("owner-1")) as Arc<dyn SessionAuthority>,
+            token: token.to_string(),
+        };
+
+        // A missing or unknown token is refused before anything else runs.
+        assert!(matches!(
+            assert_session(
+                &gate(""),
+                &command(serde_json::json!({"actor_type": "owner"}))
+            ),
+            Err(KernelError::Unauthenticated(_))
+        ));
+
+        // A valid token cannot lend its authority to another principal.
+        let mut other = command(serde_json::json!({"actor_type": "owner"}));
+        other.principal_id = "owner-intruder".into();
+        assert!(matches!(
+            assert_session(&gate("good"), &other),
+            Err(KernelError::Forbidden(_))
+        ));
+
+        // The honest pair passes.
+        assert!(
+            assert_session(
+                &gate("good"),
+                &command(serde_json::json!({"actor_type": "owner"}))
+            )
+            .is_ok()
+        );
     }
 
     #[test]

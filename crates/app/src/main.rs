@@ -11,19 +11,25 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pad_domain::KernelCommand;
-use pad_kernel::{ApplicationService, Store};
-use pad_store::{PostgresStore, SqliteStore};
+use pad_kernel::ApplicationService;
+use pad_store::SqliteStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: pad-app <operation> [--backend sqlite|postgres] [--db <path>]\n\
-         \t[--command <file> | -] [--out <file>]\n\
+        "usage: pad-app <operation> [--backend sqlite] [--db <path>]\n\
+         \t[--command <file> | -] [--out <file>] [--session <token>]\n\
          \n\
          Reads a KernelCommand JSON from --command <file> (or stdin with -),\n\
          validates it and applies it. Prints the result JSON to stdout.\n\
-         SQLite uses --db <path>. PostgreSQL uses the DATABASE_URL environment variable.\n\
+         Every command must carry a live session: pass --session <token> or set\n\
+         PAD_SESSION. A token comes from `session.open`.\n\
+         \n\
+         setup:  owner.bootstrap --db <path>   (passphrase on stdin)\n\
+         \tsession.open --db <path>      (passphrase on stdin, prints a token)\n\
+         \tsession.close --db <path>     (token on stdin, or --session)\n\
+         \n\
          --out writes the bytes of an `archive.create` result; the default is the\n\
          file name the kernel chose, in the current directory.\n\
          archive.inspect verifies one archive file and needs neither --db nor --command."
@@ -38,6 +44,7 @@ struct Args {
     command: Option<String>,
     out: Option<String>,
     archive: Option<String>,
+    session: Option<String>,
 }
 
 fn parse_args() -> Result<Args, ExitCode> {
@@ -47,6 +54,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut command = None;
     let mut out = None;
     let mut archive = None;
+    let mut session = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -55,6 +63,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--command" => command = it.next(),
             "--out" => out = it.next(),
             "--archive" => archive = it.next(),
+            "--session" => session = it.next(),
             "-h" | "--help" => return Err(usage()),
             other if !other.starts_with('-') && operation.is_none() => {
                 operation = Some(other.to_string());
@@ -73,6 +82,26 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                session,
+            }),
+            _ => Err(usage()),
+        };
+    }
+    // The identity subcommands read a secret from stdin and never take a
+    // command file. They are local-only because they need the SQLite store.
+    if matches!(
+        operation.as_deref(),
+        Some("owner.bootstrap" | "session.open" | "session.close")
+    ) {
+        return match (backend.as_str(), db.as_deref()) {
+            ("sqlite", Some(path)) if !path.trim().is_empty() => Ok(Args {
+                operation: operation.unwrap_or_default(),
+                backend,
+                db,
+                command,
+                out,
+                archive,
+                session,
             }),
             _ => Err(usage()),
         };
@@ -90,6 +119,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                session,
             })
         }
         (Some(operation), "postgres") if db.is_none() => Ok(Args {
@@ -99,6 +129,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             command,
             out,
             archive,
+            session,
         }),
         _ => Err(usage()),
     }
@@ -215,6 +246,151 @@ fn inspect_archive(path: &str) -> ExitCode {
     }
 }
 
+/// Read one secret from stdin. In a terminal the prompt is written without
+/// echo; with piped input it is read as one line. The secret never appears in
+/// `argv`, where any local process could read it from the process list.
+fn read_secret(what: &str) -> Result<String, String> {
+    use std::io::IsTerminal;
+    let value = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("{what}: "))
+            .map_err(|error| format!("cannot read the {what}: {error}"))?
+    } else {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|error| format!("cannot read the {what}: {error}"))?;
+        line
+    };
+    let value = value.trim_end_matches(['\r', '\n']).to_string();
+    if value.is_empty() {
+        return Err(format!("no {what} was provided"));
+    }
+    Ok(value)
+}
+
+/// Report one identity operation's failure in the same envelope as a command.
+fn identity_failure(operation: &str, error: &pad_domain::KernelError) -> ExitCode {
+    let out = error_envelope(
+        Some(""),
+        Some(operation),
+        error.code(),
+        &error.to_string(),
+        error.retryable(),
+    );
+    println!("{out}");
+    ExitCode::from(1)
+}
+
+/// Create the single local owner. The passphrase is read from stdin and only
+/// its Argon2id hash is stored.
+fn bootstrap_owner(db: &str) -> ExitCode {
+    let passphrase = match read_secret("owner passphrase") {
+        Ok(value) => value,
+        Err(message) => {
+            let out = error_envelope(
+                Some(""),
+                Some("owner.bootstrap"),
+                "invalid_envelope",
+                &message,
+                false,
+            );
+            println!("{out}");
+            return ExitCode::from(1);
+        }
+    };
+    let store = match SqliteStore::open(db) {
+        Ok(store) => store,
+        Err(error) => return identity_failure("owner.bootstrap", &error),
+    };
+    match store.bootstrap_owner(&passphrase) {
+        Ok(principal_id) => {
+            println!(
+                "{}",
+                json!({
+                    "status": "bootstrapped",
+                    "operation": "owner.bootstrap",
+                    "principal_id": principal_id,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => identity_failure("owner.bootstrap", &error),
+    }
+}
+
+/// Verify the passphrase and print a fresh opaque session token.
+fn open_session(db: &str) -> ExitCode {
+    let passphrase = match read_secret("owner passphrase") {
+        Ok(value) => value,
+        Err(message) => {
+            let out = error_envelope(
+                Some(""),
+                Some("session.open"),
+                "invalid_envelope",
+                &message,
+                false,
+            );
+            println!("{out}");
+            return ExitCode::from(1);
+        }
+    };
+    let store = match SqliteStore::open(db) {
+        Ok(store) => store,
+        Err(error) => return identity_failure("session.open", &error),
+    };
+    match store.open_session(&passphrase) {
+        Ok(session) => {
+            println!(
+                "{}",
+                json!({
+                    "status": "opened",
+                    "operation": "session.open",
+                    "principal_id": session.principal_id,
+                    "token": session.token,
+                    "expires_at": session.expires_at,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => identity_failure("session.open", &error),
+    }
+}
+
+/// Revoke a session. The token is read from `--session` or stdin.
+fn close_session(db: &str, session: Option<&str>) -> ExitCode {
+    let token = match session {
+        Some(token) if !token.trim().is_empty() => token.to_string(),
+        _ => match read_secret("session token") {
+            Ok(value) => value,
+            Err(message) => {
+                let out = error_envelope(
+                    Some(""),
+                    Some("session.close"),
+                    "invalid_envelope",
+                    &message,
+                    false,
+                );
+                println!("{out}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let store = match SqliteStore::open(db) {
+        Ok(store) => store,
+        Err(error) => return identity_failure("session.close", &error),
+    };
+    match store.close_session(&token) {
+        Ok(()) => {
+            println!(
+                "{}",
+                json!({"status": "closed", "operation": "session.close"})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => identity_failure("session.close", &error),
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -222,6 +398,18 @@ fn main() -> ExitCode {
     };
     if args.operation == "archive.inspect" {
         return inspect_archive(args.archive.as_deref().expect("validated by the parser"));
+    }
+    if args.operation == "owner.bootstrap" {
+        return bootstrap_owner(args.db.as_deref().expect("validated by the parser"));
+    }
+    if args.operation == "session.open" {
+        return open_session(args.db.as_deref().expect("validated by the parser"));
+    }
+    if args.operation == "session.close" {
+        return close_session(
+            args.db.as_deref().expect("validated by the parser"),
+            args.session.as_deref(),
+        );
     }
 
     let raw = match read_command(args.command.as_deref()) {
@@ -270,21 +458,43 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let store: Result<Arc<dyn Store>, pad_domain::KernelError> = match args.backend.as_str() {
-        "sqlite" => SqliteStore::open(args.db.as_deref().unwrap_or_default())
-            .map(|store| Arc::new(store) as Arc<dyn Store>),
-        "postgres" => std::env::var("DATABASE_URL")
-            .map_err(|_| {
-                pad_domain::KernelError::StorageUnavailable(
-                    "DATABASE_URL must be set when --backend postgres is selected".into(),
-                )
-            })
-            .and_then(|url| PostgresStore::connect(&url))
-            .map(|store| Arc::new(store) as Arc<dyn Store>),
-        _ => unreachable!("backend validated by argument parser"),
-    };
-    let store = match store {
-        Ok(store) => store,
+    // Identity is local: the session store lives in SQLite next to the data.
+    // A remote PostgreSQL target has no session table, so it cannot authenticate
+    // a caller and must not be allowed to run commands unauthenticated.
+    if args.backend != "sqlite" {
+        let out = error_envelope(
+            Some(&command.command_id),
+            Some(&command.operation),
+            "forbidden",
+            "the PostgreSQL backend has no session store; identity is local SQLite only",
+            false,
+        );
+        println!("{out}");
+        return ExitCode::from(1);
+    }
+    // The token travels beside the command, never inside it: a command that
+    // could carry its own proof would be able to forge it. `--session` is
+    // visible in the process list, so the environment variable is preferred
+    // for anything scripted.
+    let token = args
+        .session
+        .clone()
+        .or_else(|| std::env::var("PAD_SESSION").ok())
+        .unwrap_or_default();
+    if token.is_empty() {
+        let out = error_envelope(
+            Some(&command.command_id),
+            Some(&command.operation),
+            "unauthenticated",
+            "no session token; run `session.open` and pass --session or set PAD_SESSION",
+            false,
+        );
+        println!("{out}");
+        return ExitCode::from(1);
+    }
+
+    let store = match SqliteStore::open(args.db.as_deref().unwrap_or_default()) {
+        Ok(store) => Arc::new(store),
         Err(e) => {
             let out = error_envelope(
                 Some(&command.command_id),
@@ -298,7 +508,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let service = ApplicationService::new(store);
+    // `authenticated` is the whole gate: the kernel refuses any command whose
+    // principal this session does not prove, before it reads the payload.
+    let service = ApplicationService::authenticated(store.clone(), store.clone(), token);
     match service.execute(&command) {
         Ok(result) => {
             // The archive is bytes, not JSON: it goes to `--out`, and stdout

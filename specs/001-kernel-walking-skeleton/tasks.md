@@ -201,6 +201,13 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T066 Bound the archive reader and writer: refuse a container above 32 MiB, more than 8 entries, a manifest above 4 MiB and any record file above 8 MiB; check the entry count before reading names and read each file through a hard limit. Apply the same ceilings in `build`. Check the file size in the CLI before reading it.
 - [x] T067 Refuse a PostgreSQL target the adapter cannot protect: because it speaks no TLS, `PostgresStore::connect` rejects every non-loopback TCP host before opening a connection, and still accepts loopback and Unix-socket targets.
 
+## Phase 19: Local owner identity
+
+- [x] T068 Add `KernelError::Unauthenticated` with the `unauthenticated` wire code, non-retryable and distinct from `forbidden`.
+- [x] T069 Add migration `0006_identity`: a `principal` table whose `singleton` column guarantees at most one owner, and a `session` table holding only a token digest, the principal, creation, expiry and revocation. Never edit `0001`-`0005`.
+- [x] T070 Implement `SqliteStore::bootstrap_owner` (Argon2id PHC hash, minimum 12 characters, one owner), `open_session` (constant-time verification, 256-bit opaque token, 12-hour lifetime), `close_session` (idempotent) and `SessionAuthority::authenticate`. Expose `owner.bootstrap`, `session.open` and `session.close` in the CLI, reading the passphrase from stdin and never from `argv`.
+- [x] T071 Gate the kernel: `ApplicationService::authenticated` refuses any command whose principal the presented token does not prove, before reading the version, schema or payload. A missing, unknown, expired or revoked token is `unauthenticated`; a valid token for another principal is `forbidden`. The CLI refuses the PostgreSQL backend because it has no session store, and fails closed when no owner is bootstrapped.
+
 ---
 
 ## Historical verification record
@@ -241,7 +248,7 @@ Current verification after T032 and T037-T058:
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `git diff --check` | clean |
 
-Current verification after T059-T065:
+Current verification after T059-T067:
 
 | Check | Result |
 |---|---|
@@ -265,6 +272,32 @@ end, the CLI refuses a 33 MiB file and a 4 GiB sparse file in about 10 ms with
 `archive_rejected`, which shows the size is checked before the file is read.
 The PostgreSQL host guard is exercised with loopback, socket, remote and mixed
 targets; the remote string never reaches a connection attempt.
+
+Current verification after T068-T071:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 105 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
+
+The identity gate is proven by mutation: skipping the gate call, accepting a
+mismatched principal, ignoring revocation, ignoring expiry, storing the bearer
+token instead of its digest, skipping passphrase verification, accepting a weak
+passphrase, and dropping the single-owner constraint each turn at least one
+test red. Seven integration tests cover the adapter (one owner, refused second
+bootstrap, weak passphrase, argon2id at rest, right vs wrong passphrase, closed
+session, service gate), two unit tests cover expiry and the passphrase bound,
+and one kernel unit test covers the gate policy directly.
+
+End to end against a real database: bootstrap prints a principal and stores a
+`$argon2id$` hash; a second bootstrap is refused with `forbidden`; a wrong
+passphrase is `unauthenticated`; a command with no token is `unauthenticated`; a
+valid token with a forged `principal_id` is `forbidden`; the honest pair
+completes; an unknown token is `unauthenticated`; a closed token is refused with
+`unauthenticated: session revoked`; `session.open` on an empty database reports
+that no owner is bootstrapped; and `--backend postgres` refuses with `forbidden`
+because it has no session store.
 
 ## Dependencies & Execution Order
 

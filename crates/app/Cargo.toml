@@ -8,4 +8,5 @@ publish.workspace = true
 pad-domain.workspace = true
 pad-kernel.workspace = true
 pad-store.workspace = true
+rpassword = "7.5.4"
 serde_json = "1.0.154"

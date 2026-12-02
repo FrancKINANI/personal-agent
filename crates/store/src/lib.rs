@@ -5,8 +5,10 @@
 //! not a capability plugin; the application composes it into the trusted
 //! process, and agents/plugins do not access it directly.
 
+pub mod identity;
 pub mod postgres;
 pub mod sqlite;
 
+pub use identity::Session;
 pub use postgres::PostgresStore;
 pub use sqlite::SqliteStore;

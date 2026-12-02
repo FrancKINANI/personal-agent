@@ -100,7 +100,8 @@ fn legacy_database_is_migrated_without_losing_rows() {
             (2, "0002_event_attribution".to_string()),
             (3, "0003_decision".to_string()),
             (4, "0004_deletion_tombstone".to_string()),
-            (5, "0005_approval".to_string())
+            (5, "0005_approval".to_string()),
+            (6, "0006_identity".to_string())
         ]
     );
 

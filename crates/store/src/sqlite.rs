@@ -132,6 +132,27 @@ const MIGRATIONS: &[(&str, &str)] = &[
             ON approval(workflow_id, action_id, status);
         ALTER TABLE command_log ADD COLUMN approval_id TEXT;",
     ),
+    (
+        // The local profile has exactly one owner. `singleton` makes that a
+        // schema guarantee, not a convention: a second `principal` row is
+        // refused by the database before any application code sees it.
+        "0006_identity",
+        "CREATE TABLE IF NOT EXISTS principal (
+            principal_id    TEXT PRIMARY KEY,
+            passphrase_hash TEXT NOT NULL,
+            created_at      TEXT NOT NULL,
+            singleton       INTEGER NOT NULL UNIQUE CHECK (singleton = 1)
+        );
+        CREATE TABLE IF NOT EXISTS session (
+            token_hash   TEXT PRIMARY KEY,
+            principal_id TEXT NOT NULL REFERENCES principal(principal_id),
+            created_at   TEXT NOT NULL,
+            expires_at   TEXT NOT NULL,
+            revoked_at   TEXT
+        );
+        CREATE INDEX IF NOT EXISTS session_principal
+            ON session(principal_id, expires_at);",
+    ),
 ];
 
 fn checksum(sql: &str) -> String {
@@ -651,7 +672,7 @@ impl SqliteStore {
         })
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KernelError> {
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KernelError> {
         self.conn
             .lock()
             .map_err(|_| internal("store mutex poisoned"))

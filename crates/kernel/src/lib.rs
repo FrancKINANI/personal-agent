@@ -21,6 +21,16 @@ pub use pad_domain as domain;
 
 use pad_domain::{Approval, KernelError, MutationOutcome, Task, Workflow, WorkflowEvent};
 
+/// Resolves a presented bearer token to the principal it proves.
+///
+/// The kernel defines this boundary so that authentication is policy it owns,
+/// while the hashing and storage of credentials stay in an adapter. An
+/// implementation returns `Unauthenticated` when the token is unknown, expired,
+/// revoked or absent, and never guesses a principal.
+pub trait SessionAuthority: Send + Sync {
+    fn authenticate(&self, token: &str) -> Result<String, KernelError>;
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskMutationOutcome {
     pub task: Task,

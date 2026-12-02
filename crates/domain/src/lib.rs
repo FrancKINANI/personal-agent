@@ -728,6 +728,9 @@ pub enum KernelError {
     SchemaViolation(String),
     #[error("unsupported version: {0}")]
     UnsupportedVersion(String),
+    /// The caller did not present a token that proves the principal it claims.
+    #[error("unauthenticated: {0}")]
+    Unauthenticated(String),
     #[error("forbidden: {0}")]
     Forbidden(String),
     #[error("revision conflict")]
@@ -753,6 +756,7 @@ impl KernelError {
             KernelError::InvalidEnvelope(_) => "invalid_envelope",
             KernelError::SchemaViolation(_) => "schema_violation",
             KernelError::UnsupportedVersion(_) => "unsupported_version",
+            KernelError::Unauthenticated(_) => "unauthenticated",
             KernelError::Forbidden(_) => "forbidden",
             KernelError::RevisionConflict => "revision_conflict",
             KernelError::IdempotencyConflict => "idempotency_conflict",
