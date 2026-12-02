@@ -24,14 +24,31 @@ there.
 
 ## 2. Create a project (User Story 1)
 
+First create the single local owner and open a session. The passphrase is read
+from stdin, never from `argv`, and only its Argon2id hash is stored.
+
 ```bash
 db=$(mktemp -u /tmp/padXXXX).db
-cat > /tmp/cmd.json <<'JSON'
+pass='correct horse battery staple'
+printf '%s' "$pass" | cargo run -q -p pad-app -- owner.bootstrap --db "$db"
+session=$(printf '%s' "$pass" | cargo run -q -p pad-app -- session.open --db "$db")
+OWNER=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["principal_id"])' <<<"$session")
+export PAD_SESSION=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' <<<"$session")
+```
+
+Expected: `status: bootstrapped` with a new `owner-...` identifier, then
+`status: opened` with a `sess_...` token and a 12-hour `expires_at`. A second
+bootstrap is refused with `forbidden`. Every command below carries
+`PAD_SESSION`; without it, or with an expired or revoked token, the kernel
+returns `unauthenticated` before reading the command.
+
+```bash
+cat > /tmp/cmd.json <<JSON
 {
   "command_version": "1.0",
   "command_id": "cmd-demo-1",
   "request_id": "req-demo-1",
-  "principal_id": "owner-0001",
+  "principal_id": "$OWNER",
   "operation": "project.create",
   "workflow_id": null,
   "expected_revision": null,
@@ -49,6 +66,8 @@ cargo run -p pad-app -- project.create --db "$db" --command /tmp/cmd.json
 ```
 
 Expected: `status: completed`, `new_revision: 1`, one `event_id`, `replayed: false`.
+A command whose `principal_id` is not `$OWNER` is refused with `forbidden`, even
+with a valid token: a session proves one principal and no other.
 
 ## 3. Idempotent replay (User Story 1)
 
@@ -59,12 +78,12 @@ workflow and one event.
 ## 4. Read across a fresh process (User Story 2)
 
 ```bash
-cat > /tmp/get.json <<'JSON'
+cat > /tmp/get.json <<JSON
 {
   "command_version": "1.0",
   "command_id": "cmd-demo-2",
   "request_id": "req-demo-2",
-  "principal_id": "owner-0001",
+  "principal_id": "$OWNER",
   "operation": "project.get",
   "workflow_id": "<workflow_id from step 2>",
   "expected_revision": null,
@@ -94,7 +113,7 @@ Create `/tmp/update.json` using the `workflow_id` from step 2:
   "command_version": "1.0",
   "command_id": "cmd-demo-3",
   "request_id": "req-demo-3",
-  "principal_id": "owner-0001",
+  "principal_id": "$OWNER",
   "operation": "project.update",
   "workflow_id": "<workflow_id from step 2>",
   "expected_revision": 1,
@@ -150,19 +169,22 @@ increments both task and workflow revisions.
 
 ## 10. Select PostgreSQL instead of SQLite
 
-The application accepts either storage adapter; each backend owns an
-independent database. Selecting another backend does not copy, migrate or
-synchronize existing records. PostgreSQL creates the same core tables on first
-connection. Extensions are not installed automatically.
+The kernel has two storage adapters and each owns an independent database.
+Selecting another backend does not copy, migrate or synchronize existing
+records. The PostgreSQL adapter creates the same tables, except the identity
+tables, on first connection; extensions are not installed automatically.
+
+The CLI refuses `--backend postgres` with `forbidden`: it has no session store,
+so it cannot authenticate a caller, and running commands unproven would reopen
+the hole the identity gate closes. Identity stays local until a remote profile
+is designed. The contract-level adapter test runs the store directly and
+requires a disposable database:
 
 ```bash
 export DATABASE_URL='postgresql://pad_user:password@localhost/pad'
-cargo run -p pad-app -- project.create --backend postgres --command /tmp/cmd.json
-```
-
-The contract-level adapter test requires a disposable PostgreSQL database:
-
-```bash
 PAD_TEST_POSTGRES_URL="$DATABASE_URL" \
   cargo test -p pad-store postgres::tests::adapter_runs_the_workflow_and_task_lifecycle -- --ignored
 ```
+
+Because the adapter speaks no TLS, it refuses any non-loopback host before
+opening a connection.
