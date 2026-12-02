@@ -22,8 +22,8 @@ personal-agent/
 │   │   ├── src/{archive,export,lib,service,validation}.rs
 │   │   └── tests/schema_conformance.rs
 │   ├── store/                     (SQLite and PostgreSQL persistence adapters)
-│   │   ├── src/{lib,sqlite,postgres}.rs
-│   │   └── tests/{approvals,archive,archive_inspect,attribution,common,conflicts,create,decisions,deletion,export,idempotency,list,migrations,tasks,transitions,update}
+│   │   ├── src/{identity,lib,sqlite,postgres}.rs
+│   │   └── tests/{approvals,archive,archive_inspect,archive_limits,attribution,common,conflicts,create,decisions,deletion,export,identity,idempotency,list,migrations,tasks,transitions,update}
 │   └── app/                       (CLI adapter: pad-app)
 ├── contracts/                     (vendored copy of the canonical contracts)
 │   ├── core-contracts.schema.json
@@ -58,5 +58,6 @@ contract behind SQLite or PostgreSQL, composed statically by `crates/app`.
 
 The scope of this slice is fixed by
 [`specs/001-kernel-walking-skeleton/spec.md`](specs/001-kernel-walking-skeleton/spec.md),
-with its plan, tasks and commands contract. The CLI is unauthenticated and is
-not ready for real project data.
+with its plan, tasks and commands contract. The CLI authenticates one local
+owner with an Argon2id passphrase and opaque sessions, but it is not ready for
+real project data.

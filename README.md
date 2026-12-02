@@ -14,7 +14,7 @@ disagree, the documents win and the code is brought back to them.
 - `crates/domain` — command and state types, state machines, no I/O
 - `crates/kernel` — schema validation and the application service
 - `crates/store` — SQLite and PostgreSQL persistence adapters
-- `crates/app` — the unauthenticated `pad-app` CLI adapter
+- `crates/app` — the `pad-app` CLI adapter, which requires a proven owner session
 - `contracts/` — vendored copy of the canonical contracts from
   `personal-agent-architecture`; never edit it, change the source instead
 - `specs/` — Spec Kit feature artifacts (specification, plan, tasks, quickstart)
