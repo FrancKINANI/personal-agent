@@ -188,3 +188,65 @@ PAD_TEST_POSTGRES_URL="$DATABASE_URL" \
 
 Because the adapter speaks no TLS, it refuses any non-loopback host before
 opening a connection.
+
+## 11. Create, verify and restore a portable archive
+
+`archive.create` renders the whole owner's instance as a ZIP container; `--out`
+names the file, and the response repeats its path, size and `sha256`.
+
+```bash
+cat > /tmp/archive.json <<JSON
+{
+  "command_version": "1.0",
+  "command_id": "cmd-archive",
+  "request_id": "req-archive",
+  "principal_id": "$OWNER",
+  "operation": "archive.create",
+  "workflow_id": null,
+  "expected_revision": null,
+  "input": {},
+  "source_refs": [],
+  "trace_id": "trace-archive"
+}
+JSON
+sha=$(cargo run -q -p pad-app -- archive.create --db "$db" \
+  --command /tmp/archive.json --out /tmp/instance.zip \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["archive"]["sha256"])')
+cargo run -q -p pad-app -- archive.inspect --archive /tmp/instance.zip
+```
+
+Expected: `status: verified`, the same digest as `sha256sum /tmp/instance.zip`,
+and the record counts. Inspection needs neither `--db` nor a session.
+
+Bootstrap a second, empty database (`targetdb`), open a session and export its
+new `principal_id` as `$TARGET`. Write a command whose `input.sha256` is `$sha`
+and whose `mode` is `preview`, then `apply`:
+
+```bash
+cat > /tmp/preview.json <<JSON
+{
+  "command_version": "1.0",
+  "command_id": "cmd-preview",
+  "request_id": "req-preview",
+  "principal_id": "$TARGET",
+  "operation": "archive.import",
+  "workflow_id": null,
+  "expected_revision": null,
+  "input": { "mode": "preview", "sha256": "$sha" },
+  "source_refs": [],
+  "trace_id": "trace-preview"
+}
+JSON
+cargo run -q -p pad-app -- archive.import --db "$targetdb" \
+  --command /tmp/preview.json --archive /tmp/instance.zip
+```
+
+Expected: `applied: false` and the preflight counts; the target database still
+holds no workflow. Change `mode` to `apply` and use a fresh `command_id`: the
+same counts come back with `applied: true`, and `project.get` as `$TARGET`
+returns the restored workflow. The restored workflows belong to `$TARGET`, not
+to the source owner. Replaying the same `apply` command returns
+`replayed: true` without writing twice; a second `apply` with a new command ID
+is refused with `archive_rejected` and names the colliding workflow. A
+container whose bytes do not match the command's `sha256`, or one whose records
+were altered after creation, is refused before anything is written.

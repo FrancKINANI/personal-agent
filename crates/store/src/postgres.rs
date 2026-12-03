@@ -9,9 +9,9 @@ use pad_domain::{
     WorkflowEvent, completed_dependencies, now_rfc3339, validate_task_dependencies,
 };
 use pad_kernel::{
-    ApprovalOutcome, CreateRequest, DeleteRequest, DeletionOutcome, IssueApprovalRequest,
-    ListRequest, RecordDecisionRequest, Store, TaskAddRequest, TaskMutation, TaskMutationOutcome,
-    TaskMutationRequest, TransitionRequest, UpdateRequest, WorkflowSnapshot,
+    ApprovalOutcome, CreateRequest, DeleteRequest, DeletionOutcome, ImportOutcome, ImportRequest,
+    IssueApprovalRequest, ListRequest, RecordDecisionRequest, Store, TaskAddRequest, TaskMutation,
+    TaskMutationOutcome, TaskMutationRequest, TransitionRequest, UpdateRequest, WorkflowSnapshot,
 };
 use postgres::types::ToSql;
 use postgres::{Client, GenericClient, NoTls, Row, Transaction};
@@ -1506,6 +1506,164 @@ impl Store for PostgresStore {
             task,
             workflow_revision: next_workflow_revision,
             event_id: req.event_id,
+            replayed: false,
+        })
+    }
+
+    fn import_archive(&self, req: ImportRequest) -> Result<ImportOutcome, KernelError> {
+        let mut client = self.lock()?;
+        let mut tx = client.transaction().map_err(storage)?;
+        acquire_command_lock(&mut tx, &req.command_id)?;
+
+        let existing = tx
+            .query_opt(
+                "SELECT fingerprint FROM command_log WHERE command_id = $1",
+                p![req.command_id],
+            )
+            .map_err(storage)?;
+        if let Some(row) = existing {
+            if row.get::<_, String>(0) != req.fingerprint {
+                return Err(KernelError::IdempotencyConflict);
+            }
+            return Ok(ImportOutcome {
+                workflow_count: req.workflows.len(),
+                task_count: req.workflows.iter().map(|w| w.tasks.len()).sum(),
+                decision_count: req.workflows.iter().map(|w| w.decisions.len()).sum(),
+                event_count: req.events.len(),
+                replayed: true,
+            });
+        }
+
+        let held: Vec<String> = tx
+            .query("SELECT workflow_id FROM workflow", &[])
+            .map_err(storage)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if !held.is_empty() {
+            if let Some(collision) = req
+                .workflows
+                .iter()
+                .find(|workflow| held.contains(&workflow.workflow_id))
+            {
+                return Err(KernelError::ArchiveRejected(format!(
+                    "workflow {} already exists; an import never overwrites",
+                    collision.workflow_id
+                )));
+            }
+            return Err(KernelError::ArchiveRejected(
+                "the instance is not empty; an import applies only to an empty instance".into(),
+            ));
+        }
+
+        for workflow in &req.workflows {
+            let criteria = serde_json::to_string(&workflow.completion_criteria)
+                .map_err(|e| internal(format!("criteria serialize: {e}")))?;
+            tx.execute(
+                "INSERT INTO workflow \
+                 (workflow_id, owner_id, title, objective, completion_criteria, status, \
+                  maximum_data_class, revision, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                p![
+                    workflow.workflow_id,
+                    req.owner_id,
+                    workflow.title,
+                    workflow.objective,
+                    criteria,
+                    status_wire(workflow.status),
+                    class_wire(workflow.maximum_data_class),
+                    workflow.revision,
+                    workflow.created_at,
+                    workflow.updated_at,
+                ],
+            )
+            .map_err(storage)?;
+
+            for task in &workflow.tasks {
+                let dependencies = serde_json::to_string(&task.dependency_ids)
+                    .map_err(|e| internal(format!("task dependencies serialize: {e}")))?;
+                let task_sources = serde_json::to_string(&task.source_refs)
+                    .map_err(|e| internal(format!("task sources serialize: {e}")))?;
+                tx.execute(
+                    "INSERT INTO task \
+                     (task_id, workflow_id, title, description, status, priority, \
+                      dependency_ids, due_at, source_refs, revision, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                    p![
+                        task.task_id,
+                        workflow.workflow_id,
+                        task.title,
+                        task.description,
+                        task_status_wire(task.status),
+                        task_priority_wire(task.priority),
+                        dependencies,
+                        task.due_at,
+                        task_sources,
+                        task.revision,
+                        task.created_at,
+                        task.updated_at,
+                    ],
+                )
+                .map_err(storage)?;
+            }
+
+            for decision in &workflow.decisions {
+                let decision_sources = serde_json::to_string(&decision.source_refs)
+                    .map_err(|e| internal(format!("decision sources serialize: {e}")))?;
+                tx.execute(
+                    "INSERT INTO decision \
+                     (decision_id, workflow_id, content, author_type, author_ref, \
+                      created_at, source_refs) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    p![
+                        decision.decision_id,
+                        workflow.workflow_id,
+                        decision.content,
+                        decision.author_type,
+                        decision.author_ref,
+                        decision.created_at,
+                        decision_sources,
+                    ],
+                )
+                .map_err(storage)?;
+            }
+        }
+
+        for event in &req.events {
+            let payload = serde_json::to_string(&event.payload)
+                .map_err(|e| internal(format!("event payload serialize: {e}")))?;
+            tx.execute(
+                "INSERT INTO workflow_event \
+                 (event_id, workflow_id, sequence, event_type, actor_type, actor_ref, \
+                  command_id, occurred_at, payload, trace_id, proposal_ref) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL)",
+                p![
+                    event.event_id,
+                    event.workflow_id,
+                    event.sequence,
+                    event.event_type,
+                    event.actor_type.as_str(),
+                    event.actor_ref,
+                    event.command_id,
+                    event.occurred_at,
+                    payload,
+                ],
+            )
+            .map_err(storage)?;
+        }
+
+        tx.execute(
+            "INSERT INTO command_log (command_id, fingerprint) VALUES ($1, $2)",
+            p![req.command_id, req.fingerprint],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+
+        Ok(ImportOutcome {
+            workflow_count: req.workflows.len(),
+            task_count: req.workflows.iter().map(|w| w.tasks.len()).sum(),
+            decision_count: req.workflows.iter().map(|w| w.decisions.len()).sum(),
+            event_count: req.events.len(),
             replayed: false,
         })
     }

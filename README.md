@@ -71,7 +71,7 @@ secret the check is skipped, and nothing else in the workflow is affected.
 
 ## Status
 
-The kernel is a foundation, not a product: the CLI is unauthenticated, there is
-no deployment, and it must not hold real project data. Implemented operations,
-refusals and their limits are recorded in the feature specification and in
-`tasks.md`.
+The kernel is a foundation, not a product: the CLI is an engineering adapter,
+not the owner-facing interface, there is no deployment, and it must not hold
+real project data. Implemented operations, refusals and their limits are
+recorded in the feature specification and in `tasks.md`.

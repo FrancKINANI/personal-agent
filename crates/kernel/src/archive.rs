@@ -7,9 +7,10 @@
 //! The archive is a *read*: it writes no event and no command-log row, so a
 //! repeated `command_id` produces a fresh archive rather than a stored result.
 
+use std::collections::HashSet;
 use std::io::{Cursor, Read, Write};
 
-use pad_domain::{DataClass, KernelError, Workflow, WorkflowEvent};
+use pad_domain::{DataClass, KernelError, Workflow, WorkflowEvent, validate_task_dependencies};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
@@ -90,6 +91,25 @@ pub struct VerifiedFile {
     pub sha256: String,
 }
 
+/// A verified container and the records it carries, ready to import.
+///
+/// The records only leave this type after the whole verification pass ran, so
+/// an importer never writes a value the kernel did not first check.
+#[derive(Debug, Clone)]
+pub struct ArchiveContents {
+    pub inspection: ArchiveInspection,
+    pub workflows: Vec<Workflow>,
+    pub events: Vec<WorkflowEvent>,
+}
+
+/// The preflight summary an `archive.import` returns, before or after writing.
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchiveImportReport {
+    /// `false` for a preview, `true` once the transaction committed.
+    pub applied: bool,
+    pub inspection: ArchiveInspection,
+}
+
 /// The manifest as read, after the contract accepted it.
 #[derive(Deserialize)]
 struct ManifestView {
@@ -117,6 +137,14 @@ struct ManifestFileView {
 /// the bytes, so a container cannot describe data it does not carry. Verification
 /// happens before any caller writes or replays anything.
 pub fn inspect(bytes: &[u8]) -> Result<ArchiveInspection, KernelError> {
+    Ok(verify(bytes)?.inspection)
+}
+
+/// Run the whole verification pass and return the records it proved.
+///
+/// `inspect` and `import` both call this, so an importer cannot reach a record
+/// through a weaker gate than the one a preview reports.
+pub fn verify(bytes: &[u8]) -> Result<ArchiveContents, KernelError> {
     check_container_size(bytes.len())?;
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| reject(format!("not a readable ZIP container: {error}")))?;
@@ -179,20 +207,27 @@ pub fn inspect(bytes: &[u8]) -> Result<ArchiveInspection, KernelError> {
     check_records(&workflows, &events)?;
     check_counts(&declared, &workflows, &events)?;
     check_history(&workflows, &events)?;
+    check_identifiers(&workflows, &events)?;
+    check_dependencies(&workflows)?;
+    check_persistable(&workflows)?;
     check_class(declared.maximum_data_class, &workflows)?;
 
-    Ok(ArchiveInspection {
-        sha256: sha256_hex(bytes),
-        bytes: bytes.len() as u64,
-        archive_version: declared.archive_version,
-        created_at: declared.created_at,
-        producer: declared.producer,
-        workflow_count: workflows.len(),
-        task_count: workflows.iter().map(|w| w.tasks.len()).sum(),
-        decision_count: workflows.iter().map(|w| w.decisions.len()).sum(),
-        event_count: events.len(),
-        maximum_data_class: declared.maximum_data_class,
-        files,
+    Ok(ArchiveContents {
+        inspection: ArchiveInspection {
+            sha256: sha256_hex(bytes),
+            bytes: bytes.len() as u64,
+            archive_version: declared.archive_version,
+            created_at: declared.created_at,
+            producer: declared.producer,
+            workflow_count: workflows.len(),
+            task_count: workflows.iter().map(|w| w.tasks.len()).sum(),
+            decision_count: workflows.iter().map(|w| w.decisions.len()).sum(),
+            event_count: events.len(),
+            maximum_data_class: declared.maximum_data_class,
+            files,
+        },
+        workflows,
+        events,
     })
 }
 
@@ -261,6 +296,82 @@ fn check_history(workflows: &[Workflow], events: &[WorkflowEvent]) -> Result<(),
         {
             return Err(reject(format!(
                 "workflow {} has a gap or a repeat in its event sequence",
+                workflow.workflow_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Identifiers are primary keys in the store. A container that reuses one would
+/// either abort mid-write or silently lose a record, so it is refused before
+/// the importer opens a transaction.
+fn check_identifiers(workflows: &[Workflow], events: &[WorkflowEvent]) -> Result<(), KernelError> {
+    let mut workflow_ids = HashSet::new();
+    let mut task_ids = HashSet::new();
+    let mut decision_ids = HashSet::new();
+    for workflow in workflows {
+        if !workflow_ids.insert(workflow.workflow_id.as_str()) {
+            return Err(reject(format!(
+                "workflow identifier {} appears more than once",
+                workflow.workflow_id
+            )));
+        }
+        for task in &workflow.tasks {
+            if !task_ids.insert(task.task_id.as_str()) {
+                return Err(reject(format!(
+                    "task identifier {} appears more than once",
+                    task.task_id
+                )));
+            }
+        }
+        for decision in &workflow.decisions {
+            if !decision_ids.insert(decision.decision_id.as_str()) {
+                return Err(reject(format!(
+                    "decision identifier {} appears more than once",
+                    decision.decision_id
+                )));
+            }
+        }
+    }
+    let mut event_ids = HashSet::new();
+    for event in events {
+        if !event_ids.insert(event.event_id.as_str()) {
+            return Err(reject(format!(
+                "event identifier {} appears more than once",
+                event.event_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A restored task must keep the workflow-local dependency graph the kernel
+/// enforces: a dangling or cyclic edge would make a transition guard lie.
+fn check_dependencies(workflows: &[Workflow]) -> Result<(), KernelError> {
+    for workflow in workflows {
+        for task in &workflow.tasks {
+            validate_task_dependencies(&workflow.tasks, &task.task_id, &task.dependency_ids)
+                .map_err(|error| {
+                    reject(format!(
+                        "workflow {} task {} has an invalid dependency: {error}",
+                        workflow.workflow_id, task.task_id
+                    ))
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// An import must not silently drop a field the local store cannot hold.
+///
+/// This slice never writes workflow-level `source_refs`, so an archive that
+/// carries them is refused rather than restored incompletely.
+fn check_persistable(workflows: &[Workflow]) -> Result<(), KernelError> {
+    for workflow in workflows {
+        if !workflow.source_refs.is_empty() {
+            return Err(reject(format!(
+                "workflow {} carries source_refs the local store cannot persist",
                 workflow.workflow_id
             )));
         }

@@ -1,19 +1,20 @@
 //! Application services: the kernel's command path.
 
 use pad_domain::{
-    ActorType, Approval, ApprovalIssueInput, ApprovalStatus, ArchiveCreateInput, COMMAND_VERSION,
-    DELETION_ACTION, DataClass, DecisionRecordInput, ExportFormat, ImpactLevel, KernelCommand,
-    KernelError, MutationOutcome, ProjectCompleteInput, ProjectCreateInput, ProjectDeleteInput,
-    ProjectExportInput, ProjectListInput, ProjectStatus, ProjectTransitionInput,
-    ProjectUpdateChanges, ProjectUpdateInput, Task, TaskActionInput, TaskAddInput, TaskStatus,
-    TaskTransitionInput, TaskUpdateChanges, TaskUpdateInput, Workflow, approval_expires_at,
-    approval_fingerprint, new_id, now_rfc3339,
+    ActorType, Approval, ApprovalIssueInput, ApprovalStatus, ArchiveCreateInput,
+    ArchiveImportInput, ArchiveImportMode, COMMAND_VERSION, DELETION_ACTION, DataClass,
+    DecisionRecordInput, ExportFormat, ImpactLevel, KernelCommand, KernelError, MutationOutcome,
+    ProjectCompleteInput, ProjectCreateInput, ProjectDeleteInput, ProjectExportInput,
+    ProjectListInput, ProjectStatus, ProjectTransitionInput, ProjectUpdateChanges,
+    ProjectUpdateInput, Task, TaskActionInput, TaskAddInput, TaskStatus, TaskTransitionInput,
+    TaskUpdateChanges, TaskUpdateInput, Workflow, approval_expires_at, approval_fingerprint,
+    new_id, now_rfc3339,
 };
 
-use crate::archive::ArchiveDocument;
+use crate::archive::{ArchiveContents, ArchiveDocument, ArchiveImportReport};
 use crate::export::render;
 use crate::validation;
-use crate::{Store, TaskMutationOutcome};
+use crate::{ImportOutcome, ImportRequest, Store, TaskMutationOutcome};
 
 /// Trace and proposal references recorded on the audit event.
 #[derive(Debug, Clone)]
@@ -252,6 +253,7 @@ pub struct CommandResult {
     pub export: Option<ExportDocument>,
     pub approval: Option<Approval>,
     pub archive: Option<ArchiveDocument>,
+    pub archive_import: Option<ArchiveImportReport>,
     pub deletion: Option<DeletionReceipt>,
 }
 
@@ -377,14 +379,7 @@ impl<S: Store> ApplicationService<S> {
 
     /// Validate, authorize and dispatch one command.
     pub fn execute(&self, cmd: &KernelCommand) -> Result<CommandResult, KernelError> {
-        if let Some(gate) = &self.gate {
-            assert_session(gate, cmd)?;
-        }
-        if cmd.command_version != COMMAND_VERSION {
-            return Err(KernelError::UnsupportedVersion(cmd.command_version.clone()));
-        }
-        validation::validate_command(cmd)?;
-        validate_origin(cmd)?;
+        self.prepare(cmd)?;
         match cmd.operation.as_str() {
             "project.create" => self.create_project(cmd),
             "project.get" => self.get_project(cmd),
@@ -394,6 +389,10 @@ impl<S: Store> ApplicationService<S> {
             "project.delete" => self.delete_project(cmd),
             "approval.issue" => self.issue_approval(cmd),
             "archive.create" => self.create_archive(cmd),
+            "archive.import" => Err(KernelError::InvalidEnvelope(
+                "archive.import carries its container beside the command; call import_archive"
+                    .into(),
+            )),
             "decision.record" => self.record_decision(cmd),
             "task.add" => self.add_task(cmd),
             "task.update" => self.update_task(cmd),
@@ -408,6 +407,113 @@ impl<S: Store> ApplicationService<S> {
                 "operation not implemented in this slice: {other}"
             ))),
         }
+    }
+
+    /// Apply the same gate, version, schema and origin checks `execute` applies.
+    ///
+    /// Import is the one command whose payload arrives beside the envelope, so
+    /// it gets its own entry point without a weaker path to the store.
+    fn prepare(&self, cmd: &KernelCommand) -> Result<(), KernelError> {
+        if let Some(gate) = &self.gate {
+            assert_session(gate, cmd)?;
+        }
+        if cmd.command_version != COMMAND_VERSION {
+            return Err(KernelError::UnsupportedVersion(cmd.command_version.clone()));
+        }
+        validation::validate_command(cmd)?;
+        validate_origin(cmd)?;
+        Ok(())
+    }
+
+    /// Verify one `archive.import` container and, in `apply` mode, restore it.
+    ///
+    /// The bytes travel beside the command, like a session token: the command's
+    /// `sha256` is the owner's exact confirmation of the container it reviewed.
+    /// Verification runs on every call, including an idempotent replay, so a
+    /// container that changed after the preview can never ride an old command.
+    pub fn import_archive(
+        &self,
+        cmd: &KernelCommand,
+        bytes: &[u8],
+    ) -> Result<CommandResult, KernelError> {
+        self.prepare(cmd)?;
+        if cmd.operation != "archive.import" {
+            return Err(KernelError::InvalidEnvelope(format!(
+                "import_archive accepts only archive.import, not {}",
+                cmd.operation
+            )));
+        }
+        self.apply_import(cmd, bytes)
+    }
+
+    fn apply_import(
+        &self,
+        cmd: &KernelCommand,
+        bytes: &[u8],
+    ) -> Result<CommandResult, KernelError> {
+        let input: ArchiveImportInput = serde_json::from_value(cmd.input.clone())
+            .map_err(|e| KernelError::SchemaViolation(format!("archive.import input: {e}")))?;
+        if cmd.actor_type() != ActorType::Owner {
+            return Err(KernelError::Forbidden(
+                "archive.import is an explicit owner action".into(),
+            ));
+        }
+
+        let ArchiveContents {
+            inspection,
+            workflows,
+            events,
+        } = crate::archive::verify(bytes)?;
+        if inspection.sha256 != input.sha256 {
+            return Err(KernelError::ArchiveRejected(format!(
+                "the container digest is {}, the command names {}; preview the same bytes before applying",
+                inspection.sha256, input.sha256
+            )));
+        }
+
+        let outcome = match input.mode {
+            ArchiveImportMode::Preview => ImportOutcome {
+                workflow_count: inspection.workflow_count,
+                task_count: inspection.task_count,
+                decision_count: inspection.decision_count,
+                event_count: inspection.event_count,
+                replayed: false,
+            },
+            ArchiveImportMode::Apply => {
+                // A restore onto a freshly bootstrapped instance mints a new
+                // owner id; the request binds the history to the importing
+                // principal, which is what makes the restored data reachable.
+                self.store.import_archive(ImportRequest {
+                    command_id: cmd.command_id.clone(),
+                    fingerprint: cmd.fingerprint(),
+                    owner_id: cmd.principal_id.clone(),
+                    workflows,
+                    events,
+                })?
+            }
+        };
+
+        Ok(CommandResult {
+            status: "completed",
+            command_id: cmd.command_id.clone(),
+            operation: cmd.operation.clone(),
+            workflow_id: None,
+            new_revision: None,
+            event_id: None,
+            replayed: outcome.replayed,
+            state: None,
+            task: None,
+            workflows: None,
+            next_cursor: None,
+            approval: None,
+            archive: None,
+            export: None,
+            archive_import: Some(ArchiveImportReport {
+                applied: input.mode == ArchiveImportMode::Apply,
+                inspection,
+            }),
+            deletion: None,
+        })
     }
 
     fn task_mutation_result(
@@ -431,6 +537,7 @@ impl<S: Store> ApplicationService<S> {
             archive: None,
             export: None,
             deletion: None,
+            archive_import: None,
         }
     }
 
@@ -484,6 +591,7 @@ impl<S: Store> ApplicationService<S> {
             archive: None,
             export: None,
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -513,6 +621,7 @@ impl<S: Store> ApplicationService<S> {
             archive: None,
             export: None,
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -563,6 +672,7 @@ impl<S: Store> ApplicationService<S> {
                 content,
             }),
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -666,6 +776,7 @@ impl<S: Store> ApplicationService<S> {
             approval: Some(outcome.approval),
             archive: None,
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -703,6 +814,7 @@ impl<S: Store> ApplicationService<S> {
             approval: None,
             archive: Some(archive),
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -757,6 +869,7 @@ impl<S: Store> ApplicationService<S> {
             approval: None,
             archive: None,
             export: None,
+            archive_import: None,
             deletion: Some(DeletionReceipt {
                 workflow_id: outcome.workflow_id,
                 deleted_at: outcome.deleted_at,
@@ -793,6 +906,7 @@ impl<S: Store> ApplicationService<S> {
             approval: None,
             archive: None,
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -848,6 +962,7 @@ impl<S: Store> ApplicationService<S> {
             archive: None,
             export: None,
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -912,6 +1027,7 @@ impl<S: Store> ApplicationService<S> {
             archive: None,
             export: None,
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -957,6 +1073,7 @@ impl<S: Store> ApplicationService<S> {
             archive: None,
             export: None,
             deletion: None,
+            archive_import: None,
         })
     }
 
@@ -1169,6 +1286,7 @@ impl<S: Store> ApplicationService<S> {
             archive: None,
             export: None,
             deletion: None,
+            archive_import: None,
         })
     }
 }

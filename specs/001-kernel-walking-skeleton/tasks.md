@@ -213,6 +213,15 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T070 Implement `SqliteStore::bootstrap_owner` (Argon2id PHC hash, minimum 12 characters, one owner), `open_session` (constant-time verification, 256-bit opaque token, 12-hour lifetime), `close_session` (idempotent) and `SessionAuthority::authenticate`. Expose `owner.bootstrap`, `session.open` and `session.close` in the CLI, reading the passphrase from stdin and never from `argv`.
 - [x] T071 Gate the kernel: `ApplicationService::authenticated` refuses any command whose principal the presented token does not prove, before reading the version, schema or payload. A missing, unknown, expired or revoked token is `unauthenticated`; a valid token for another principal is `forbidden`. The CLI refuses the PostgreSQL backend because it has no session store, and fails closed when no owner is bootstrapped.
 
+## Phase 20: Archive import
+
+- [x] T072 Add `ArchiveImportInput` (`mode` = `preview` | `apply`, `sha256`) to the canonical contract, branch `archive.import` on its payload, and sync the copy with `mise run contracts:sync`.
+- [x] T073 Refactor `pad_kernel::archive::inspect` into `verify`, returning the inspection plus the records it proved, and add two invariants: unique identifiers inside the container, and every task dependency resolving within its own workflow without a cycle.
+- [x] T074 Add `ApplicationService::import_archive`, which runs the same gate and validation as `execute`, accepts only `archive.import`, requires an owner and a container digest equal to the command's `sha256`, reports a preview without writing, and hands the verified records to the store in apply mode.
+- [x] T075 Implement `Store::import_archive` in both adapters: one transaction, refusal of a non-empty instance with the colliding workflow named, owner rebinding, no approval/session/grant row, and command-journal idempotency without a business event.
+- [x] T076 Expose `archive.import --archive <file>` in the CLI, reusing the bounded reader from `archive.inspect`, and print the preflight report.
+- [x] T077 Cover the round trip, preview, digest mismatch, tampered container, collision, replay, forced partial-write failure, non-executable archived approval and owner rebinding; prove each guard by mutation and the whole path through the CLI.
+
 ---
 
 ## Historical verification record
@@ -303,6 +312,39 @@ completes; an unknown token is `unauthenticated`; a closed token is refused with
 `unauthenticated: session revoked`; `session.open` on an empty database reports
 that no owner is bootstrapped; and `--backend postgres` refuses with `forbidden`
 because it has no session store.
+
+Current verification after T072-T077:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 116 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
+| contract check | canonical examples still accepted and rejected; `archive.import` adds no example file |
+
+Archive import is proven by nine integration tests: a verified container
+restores into an empty instance with its tasks, decisions and three events; a
+preview writes nothing; a command digest that disagrees with the bytes is
+refused; a tampered record file that keeps its length is refused by the
+manifest digest; a non-empty instance is refused with the colliding workflow
+named; the same command replays without writing twice; a forced duplicate
+primary key inside the transaction leaves no workflow, task or event behind; an
+archived `approval.issued` event cannot authorize `project.delete`; and the
+restored workflow belongs to the importing principal, not the source owner.
+
+Each guard is killed by mutation: skipping the digest comparison, the
+empty-instance check, the command-journal insert or the identifier check turns
+at least one test red. Two verification tests were added for duplicate
+identifiers and a dangling task dependency.
+
+End to end against two real databases: `archive.create` writes a ZIP whose
+digest matches `sha256sum`; `archive.inspect` reports `verified`; a preview
+returns `applied: false` with the counts and leaves the target empty; apply
+returns `applied: true`; `project.get` as the new owner returns the restored
+workflow; the source owner's id is refused because it does not match the
+session;
+replaying the same command returns `replayed: true`; and a second import with a
+new command id fails with `archive_rejected` naming the colliding workflow.
 
 ## Dependencies & Execution Order
 

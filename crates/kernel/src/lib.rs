@@ -10,7 +10,9 @@ pub mod export;
 pub mod service;
 pub mod validation;
 
-pub use archive::{ArchiveDocument, ArchiveInspection, VerifiedFile};
+pub use archive::{
+    ArchiveContents, ArchiveDocument, ArchiveImportReport, ArchiveInspection, VerifiedFile,
+};
 pub use service::{
     ApplicationService, CommandAttribution, CommandResult, CreateRequest, DeleteRequest,
     DeletionReceipt, ExportDocument, IssueApprovalRequest, ListRequest, RecordDecisionRequest,
@@ -61,6 +63,27 @@ pub struct ApprovalOutcome {
 pub struct WorkflowSnapshot {
     pub workflow: Workflow,
     pub events: Vec<WorkflowEvent>,
+}
+
+/// A verified archive handed to the store for one atomic import.
+#[derive(Debug, Clone)]
+pub struct ImportRequest {
+    pub command_id: String,
+    pub fingerprint: String,
+    /// The owner the imported history is rebound to.
+    pub owner_id: String,
+    pub workflows: Vec<Workflow>,
+    pub events: Vec<WorkflowEvent>,
+}
+
+/// What one import wrote, or would have written on an idempotent replay.
+#[derive(Debug, Clone)]
+pub struct ImportOutcome {
+    pub workflow_count: usize,
+    pub task_count: usize,
+    pub decision_count: usize,
+    pub event_count: usize,
+    pub replayed: bool,
 }
 
 /// Trusted persistence-adapter boundary owned and defined by the kernel.
@@ -116,6 +139,12 @@ pub trait Store: Send + Sync {
         owner_id: &str,
         workflow_id: &str,
     ) -> Result<Option<Vec<WorkflowEvent>>, KernelError>;
+
+    /// Persist one verified archive in a single transaction.
+    ///
+    /// The store only performs the guarded write; the kernel has already
+    /// verified every record and rebound its owner.
+    fn import_archive(&self, req: ImportRequest) -> Result<ImportOutcome, KernelError>;
 
     /// Read an owner's complete retained history in one consistent snapshot.
     ///
@@ -181,6 +210,10 @@ impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
         workflow_id: &str,
     ) -> Result<Option<Vec<WorkflowEvent>>, KernelError> {
         (**self).list_events(owner_id, workflow_id)
+    }
+
+    fn import_archive(&self, req: ImportRequest) -> Result<ImportOutcome, KernelError> {
+        (**self).import_archive(req)
     }
 
     fn snapshot(&self, owner_id: &str) -> Result<Vec<WorkflowSnapshot>, KernelError> {

@@ -1862,6 +1862,27 @@
       "additionalProperties": false,
       "properties": {}
     },
+    "ArchiveImportInput": {
+      "description": "Preview verifies and reports without writing; apply restores the whole container into an empty instance. The container bytes travel beside the command, and sha256 binds the command to exactly the bytes the owner reviewed.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "sha256"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "preview",
+            "apply"
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
     "ArchiveManifest": {
       "description": "Manifest of a portable archive. Every listed file is covered by its SHA-256, which detects corruption but does not authenticate the sender.",
       "type": "object",
@@ -1994,7 +2015,8 @@
             "approval.issue",
             "project.export",
             "project.delete",
-            "archive.create"
+            "archive.create",
+            "archive.import"
           ]
         },
         "workflow_id": {
@@ -2084,6 +2106,25 @@
             "properties": {
               "input": {
                 "$ref": "#/$defs/ArchiveCreateInput"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "archive.import"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "input": {
+                "$ref": "#/$defs/ArchiveImportInput"
               }
             }
           }
@@ -2527,7 +2568,8 @@
               "operation": {
                 "enum": [
                   "project.create",
-                  "archive.create"
+                  "archive.create",
+                  "archive.import"
                 ]
               }
             },

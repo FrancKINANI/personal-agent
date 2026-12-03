@@ -288,6 +288,25 @@ pub struct ApprovalIssueInput {}
 #[serde(deny_unknown_fields)]
 pub struct ArchiveCreateInput {}
 
+/// How an archive import is requested: verify only, or verify and write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveImportMode {
+    Preview,
+    Apply,
+}
+
+/// The `archive.import` payload extracted after validation.
+///
+/// The container bytes arrive beside the command, like the session token; the
+/// digest binds the command to exactly the bytes the owner verified.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveImportInput {
+    pub mode: ArchiveImportMode,
+    pub sha256: String,
+}
+
 /// Declared impact of an action, from local computation to a high-consequence
 /// external effect (see `ACTION_IMPACT_AND_APPROVAL.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

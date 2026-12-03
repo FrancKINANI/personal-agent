@@ -32,7 +32,9 @@ fn usage() -> ExitCode {
          \n\
          --out writes the bytes of an `archive.create` result; the default is the\n\
          file name the kernel chose, in the current directory.\n\
-         archive.inspect verifies one archive file and needs neither --db nor --command."
+         archive.inspect verifies one archive file and needs neither --db nor --command.\n\
+         archive.import restores one archive file: --archive <path> with a command\n\
+         whose input names mode preview|apply and the file's sha256."
     );
     ExitCode::from(2)
 }
@@ -106,6 +108,25 @@ fn parse_args() -> Result<Args, ExitCode> {
             _ => Err(usage()),
         };
     }
+    // Import reads the untrusted container from a file beside the command.
+    if operation.as_deref() == Some("archive.import") {
+        return match (backend.as_str(), db.as_deref(), archive.as_deref()) {
+            ("sqlite", Some(path), Some(source))
+                if !path.trim().is_empty() && !source.trim().is_empty() =>
+            {
+                Ok(Args {
+                    operation: "archive.import".to_string(),
+                    backend,
+                    db,
+                    command,
+                    out,
+                    archive,
+                    session,
+                })
+            }
+            _ => Err(usage()),
+        };
+    }
     // An empty path would open a throwaway temporary database, so the command
     // would report success without persisting anything. Refuse it instead.
     match (operation, backend.as_str()) {
@@ -170,50 +191,49 @@ fn error_envelope(
     })
 }
 
-/// Verify one archive file. Reads bytes and reports; the store is never opened.
-fn inspect_archive(path: &str) -> ExitCode {
-    // The file is untrusted, so it is never read whole before a bound applies:
-    // the size is checked first, then the read itself stops one byte past the
-    // kernel's ceiling so a file that grows cannot outrun the check.
+/// One bounded-read failure, split by the wire code the caller should see.
+struct ReadFailure {
+    code: &'static str,
+    message: String,
+}
+
+/// Read one untrusted archive with the kernel's ceiling applied before and
+/// during the read: a file that grows cannot outrun the check.
+fn read_archive_file(path: &str) -> Result<Vec<u8>, ReadFailure> {
     let limit = pad_kernel::archive::MAX_CONTAINER_BYTES;
     let declared_len = std::fs::metadata(path).map(|meta| meta.len()).ok();
     if let Some(len) = declared_len
         && len > limit
     {
-        let out = error_envelope(
-            Some(""),
-            Some("archive.inspect"),
-            "archive_rejected",
-            &format!("the container is {len} bytes, above the {limit}-byte limit"),
-            false,
-        );
-        println!("{out}");
-        return ExitCode::from(1);
+        return Err(ReadFailure {
+            code: "archive_rejected",
+            message: format!("the container is {len} bytes, above the {limit}-byte limit"),
+        });
     }
-    let bytes = match std::fs::File::open(path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            match file.take(limit + 1).read_to_end(&mut bytes) {
-                Ok(_) => bytes,
-                Err(error) => {
-                    let out = error_envelope(
-                        Some(""),
-                        Some("archive.inspect"),
-                        "dependency_unavailable",
-                        &format!("cannot read {path}: {error}"),
-                        false,
-                    );
-                    println!("{out}");
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        Err(error) => {
+    let file = std::fs::File::open(path).map_err(|error| ReadFailure {
+        code: "dependency_unavailable",
+        message: format!("cannot read {path}: {error}"),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ReadFailure {
+            code: "dependency_unavailable",
+            message: format!("cannot read {path}: {error}"),
+        })?;
+    Ok(bytes)
+}
+
+/// Verify one archive file. Reads bytes and reports; the store is never opened.
+fn inspect_archive(path: &str) -> ExitCode {
+    let bytes = match read_archive_file(path) {
+        Ok(bytes) => bytes,
+        Err(failure) => {
             let out = error_envelope(
                 Some(""),
                 Some("archive.inspect"),
-                "dependency_unavailable",
-                &format!("cannot read {path}: {error}"),
+                failure.code,
+                &failure.message,
                 false,
             );
             println!("{out}");
@@ -511,7 +531,26 @@ fn main() -> ExitCode {
     // `authenticated` is the whole gate: the kernel refuses any command whose
     // principal this session does not prove, before it reads the payload.
     let service = ApplicationService::authenticated(store.clone(), store.clone(), token);
-    match service.execute(&command) {
+    let outcome = if command.operation == "archive.import" {
+        let path = args.archive.as_deref().expect("validated by the parser");
+        match read_archive_file(path) {
+            Ok(bytes) => service.import_archive(&command, &bytes),
+            Err(failure) => {
+                let out = error_envelope(
+                    Some(&command.command_id),
+                    Some(&command.operation),
+                    failure.code,
+                    &failure.message,
+                    false,
+                );
+                println!("{out}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        service.execute(&command)
+    };
+    match outcome {
         Ok(result) => {
             // The archive is bytes, not JSON: it goes to `--out`, and stdout
             // only carries its identity so a caller can record the digest.
@@ -556,6 +595,7 @@ fn main() -> ExitCode {
                 "export": result.export,
                 "approval": result.approval,
                 "archive": archive,
+                "archive_import": result.archive_import,
                 "deletion": result.deletion,
             });
             println!("{out}");

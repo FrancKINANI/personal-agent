@@ -320,6 +320,56 @@ fn refuses_a_manifest_that_violates_the_canonical_contract() {
 }
 
 #[test]
+fn refuses_an_archive_that_reuses_a_workflow_identifier() {
+    let h = harness();
+    create_with_history(&h, "own", "owner-0001");
+    let (workflows, events) = records(&h);
+
+    let mut parsed: Vec<Value> = serde_json::from_slice(&workflows).expect("workflows");
+    let duplicate = parsed[0].clone();
+    parsed.push(duplicate);
+    let edited = serde_json::to_vec(&parsed).expect("workflows serialize");
+    let manifest = manifest_for(&edited, &events);
+    let bytes = pack(&[
+        ("manifest.json", manifest.to_string().as_bytes()),
+        ("workflows.json", &edited),
+        ("events.json", &events),
+    ]);
+
+    match pad_kernel::archive::inspect(&bytes) {
+        Err(KernelError::ArchiveRejected(reason)) => {
+            assert!(reason.contains("identifier"), "{reason}");
+            assert!(reason.contains("more than once"), "{reason}");
+        }
+        other => panic!("expected an identifier refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn refuses_a_task_whose_dependency_is_outside_its_workflow() {
+    let h = harness();
+    create_with_history(&h, "own", "owner-0001");
+    let (workflows, events) = records(&h);
+
+    let mut parsed: Vec<Value> = serde_json::from_slice(&workflows).expect("workflows");
+    parsed[0]["tasks"][0]["dependency_ids"] = json!(["task-missing"]);
+    let edited = serde_json::to_vec(&parsed).expect("workflows serialize");
+    let manifest = manifest_for(&edited, &events);
+    let bytes = pack(&[
+        ("manifest.json", manifest.to_string().as_bytes()),
+        ("workflows.json", &edited),
+        ("events.json", &events),
+    ]);
+
+    match pad_kernel::archive::inspect(&bytes) {
+        Err(KernelError::ArchiveRejected(reason)) => {
+            assert!(reason.contains("dependency"), "{reason}");
+        }
+        other => panic!("expected a dependency refusal, got {other:?}"),
+    }
+}
+
+#[test]
 fn reports_the_digest_of_the_container_it_verified() {
     let h = harness();
     create_with_history(&h, "own", "owner-0001");
