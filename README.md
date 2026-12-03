@@ -30,6 +30,10 @@ mise run test         # cargo test --workspace
 End-to-end command-line scenarios are in
 [`specs/001-kernel-walking-skeleton/quickstart.md`](specs/001-kernel-walking-skeleton/quickstart.md).
 
+Current implementation status, the evidence behind each slice and the ordered
+next gates are recorded in the documentation repository's
+[`IMPLEMENTATION_STATUS.md`](../personal-agent-architecture/docs/architecture/IMPLEMENTATION_STATUS.md).
+
 ## Keeping the contracts in step
 
 `contracts/` is a copy, not a second source. Change a contract in

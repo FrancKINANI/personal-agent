@@ -16,6 +16,11 @@ description: "Task list for the kernel walking skeleton"
 > as the documentation repository: the Node checker and the canonical schema
 > stayed there, and the workspace validates against `contracts/`.
 
+> **Current status.** The authoritative snapshot, proof and next gates are in
+> `personal-agent-architecture/docs/architecture/IMPLEMENTATION_STATUS.md`. The
+> verification blocks at the end of this file are a historical log; when they
+> disagree with that document, the document is newer and this log is corrected.
+
 **Tests**: Included — SC-004 requires validator agreement with the canonical
 examples, and SC-002/SC-003 require reproducible assertions, so tests are
 explicitly requested.
