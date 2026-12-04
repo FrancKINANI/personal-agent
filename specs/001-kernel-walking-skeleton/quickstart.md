@@ -250,3 +250,63 @@ to the source owner. Replaying the same `apply` command returns
 is refused with `archive_rejected` and names the colliding workflow. A
 container whose bytes do not match the command's `sha256`, or one whose records
 were altered after creation, is refused before anything is written.
+
+## 12. Delete with a durable ledger
+
+`project.delete` refuses to run unless it can record the intent in an
+independent ledger first. The default is `<db>.deletion-ledger`; `--ledger`
+names another path. Using the database from section 2, recover the workflow id
+from a replay of its create command, then issue the confirmation and delete:
+
+```bash
+WF=$(cargo run -q -p pad-app -- project.create --db "$db" \
+  --command /tmp/cmd.json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["workflow_id"])')
+
+cat > /tmp/approve.json <<JSON
+{
+  "command_version": "1.0",
+  "command_id": "cmd-approve",
+  "request_id": "req-approve",
+  "principal_id": "$OWNER",
+  "operation": "approval.issue",
+  "workflow_id": "$WF",
+  "expected_revision": 1,
+  "input": {},
+  "source_refs": [],
+  "trace_id": "trace-approve"
+}
+JSON
+approval=$(cargo run -q -p pad-app -- approval.issue --db "$db" \
+  --command /tmp/approve.json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["approval"]["approval_id"])')
+
+cat > /tmp/delete.json <<JSON
+{
+  "command_version": "1.0",
+  "command_id": "cmd-delete",
+  "request_id": "req-delete",
+  "principal_id": "$OWNER",
+  "operation": "project.delete",
+  "workflow_id": "$WF",
+  "expected_revision": 1,
+  "input": { "confirmation_id": "$approval" },
+  "source_refs": [],
+  "trace_id": "trace-delete"
+}
+JSON
+cargo run -q -p pad-app -- project.delete --db "$db" \
+  --command /tmp/delete.json --ledger /tmp/deletion-ledger.jsonl
+cat /tmp/deletion-ledger.jsonl
+```
+
+Expected: `status: completed` with a deletion receipt, and two ledger lines —
+an `intent` with the workflow, command, fingerprint and expected revision, then
+a `completion` with the final revision and timestamp. No business text is
+written. To prove recovery, copy the database before the deletion
+(`sqlite3 "$db" "VACUUM INTO '/tmp/restored.db'"`), delete, then run
+`project.list --db /tmp/restored.db --ledger /tmp/deletion-ledger.jsonl`: the
+store reapplies the ledger at open and the list is empty, while
+`deletion_tombstone` and the deletion journal row are present. Pointing
+`--ledger` at a path that cannot be written (for example a directory) fails the
+deletion with `dependency_unavailable` and leaves the workflow intact.

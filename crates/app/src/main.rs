@@ -34,7 +34,8 @@ fn usage() -> ExitCode {
          file name the kernel chose, in the current directory.\n\
          archive.inspect verifies one archive file and needs neither --db nor --command.\n\
          archive.import restores one archive file: --archive <path> with a command\n\
-         whose input names mode preview|apply and the file's sha256."
+         whose input names mode preview|apply and the file's sha256.\n\
+         --ledger <path> moves the deletion ledger; the default is <db>.deletion-ledger."
     );
     ExitCode::from(2)
 }
@@ -46,6 +47,7 @@ struct Args {
     command: Option<String>,
     out: Option<String>,
     archive: Option<String>,
+    ledger: Option<String>,
     session: Option<String>,
 }
 
@@ -56,6 +58,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut command = None;
     let mut out = None;
     let mut archive = None;
+    let mut ledger = None;
     let mut session = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -65,6 +68,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--command" => command = it.next(),
             "--out" => out = it.next(),
             "--archive" => archive = it.next(),
+            "--ledger" => ledger = it.next(),
             "--session" => session = it.next(),
             "-h" | "--help" => return Err(usage()),
             other if !other.starts_with('-') && operation.is_none() => {
@@ -84,6 +88,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                ledger,
                 session,
             }),
             _ => Err(usage()),
@@ -103,6 +108,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                ledger,
                 session,
             }),
             _ => Err(usage()),
@@ -121,6 +127,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                     command,
                     out,
                     archive,
+                    ledger,
                     session,
                 })
             }
@@ -140,6 +147,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                ledger,
                 session,
             })
         }
@@ -150,6 +158,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             command,
             out,
             archive,
+            ledger,
             session,
         }),
         _ => Err(usage()),
@@ -513,7 +522,12 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let store = match SqliteStore::open(args.db.as_deref().unwrap_or_default()) {
+    let db = args.db.as_deref().unwrap_or_default();
+    let opened = match args.ledger.as_deref() {
+        Some(ledger) => SqliteStore::open_with_ledger(db, Some(std::path::Path::new(ledger))),
+        None => SqliteStore::open(db),
+    };
+    let store = match opened {
         Ok(store) => Arc::new(store),
         Err(e) => {
             let out = error_envelope(

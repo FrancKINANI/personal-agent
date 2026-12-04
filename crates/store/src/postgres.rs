@@ -4,9 +4,9 @@
 use std::sync::Mutex;
 
 use pad_domain::{
-    ActorType, Approval, ApprovalStatus, DELETION_ACTION, DataClass, Decision, ImpactLevel,
-    KernelError, MutationOutcome, ProjectStatus, Task, TaskPriority, TaskStatus, Workflow,
-    WorkflowEvent, completed_dependencies, now_rfc3339, validate_task_dependencies,
+    ActorType, Approval, ApprovalStatus, DataClass, Decision, ImpactLevel, KernelError,
+    MutationOutcome, ProjectStatus, Task, TaskPriority, TaskStatus, Workflow, WorkflowEvent,
+    completed_dependencies, now_rfc3339, validate_task_dependencies,
 };
 use pad_kernel::{
     ApprovalOutcome, CreateRequest, DeleteRequest, DeletionOutcome, ImportOutcome, ImportRequest,
@@ -953,142 +953,15 @@ impl Store for PostgresStore {
         })
     }
 
-    fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError> {
-        let mut client = self.lock()?;
-        let mut tx = client.transaction().map_err(storage)?;
-        acquire_command_lock(&mut tx, &req.command_id)?;
-
-        if let Some(row) = tx
-            .query_opt(
-                "SELECT fingerprint, workflow_id, new_revision \
-                 FROM command_log WHERE command_id=$1",
-                p![req.command_id],
-            )
-            .map_err(storage)?
-        {
-            let fingerprint: String = row.get(0);
-            if fingerprint != req.fingerprint {
-                return Err(KernelError::IdempotencyConflict);
-            }
-            let workflow_id: Option<String> = row.get(1);
-            let revision: Option<i64> = row.get(2);
-            let tombstone = tx
-                .query_opt(
-                    "SELECT deleted_at FROM deletion_tombstone WHERE workflow_id=$1",
-                    p![workflow_id.as_deref()],
-                )
-                .map_err(storage)?;
-            let Some(tombstone) = tombstone else {
-                return Err(internal(
-                    "deletion receipt missing for a replayed deletion command",
-                ));
-            };
-            tx.commit().map_err(storage)?;
-            return Ok(DeletionOutcome {
-                workflow_id: workflow_id.unwrap_or_default(),
-                deleted_at: tombstone.get(0),
-                final_revision: revision.unwrap_or_default(),
-                replayed: true,
-            });
-        }
-
-        let row = tx
-            .query_opt(
-                "SELECT revision FROM workflow \
-                 WHERE workflow_id=$1 AND owner_id=$2 FOR UPDATE",
-                p![req.workflow_id, req.principal_id],
-            )
-            .map_err(storage)?;
-        let Some(row) = row else {
-            return Err(KernelError::NotFound);
-        };
-        let revision: i64 = row.get(0);
-        if revision != req.expected_revision {
-            return Err(KernelError::RevisionConflict);
-        }
-
-        // Consume the approval in the same transaction as the purge.
-        let consumed = tx
-            .execute(
-                "UPDATE approval SET status='consumed' \
-                 WHERE approval_id=$1 AND principal_id=$2 AND action_id=$3 \
-                   AND workflow_id=$4 AND action_fingerprint=$5 \
-                   AND status='pending' \
-                   AND expires_at::timestamptz > $6::timestamptz",
-                p![
-                    req.approval_id,
-                    req.principal_id,
-                    DELETION_ACTION,
-                    req.workflow_id,
-                    req.approval_fingerprint,
-                    req.now
-                ],
-            )
-            .map_err(storage)?;
-        if consumed != 1 {
-            return Err(KernelError::Forbidden(
-                "project.delete requires a pending approval issued for this workflow, \
-                 owner and revision"
-                    .into(),
-            ));
-        }
-
-        tx.execute("DELETE FROM task WHERE workflow_id=$1", p![req.workflow_id])
-            .map_err(storage)?;
-        tx.execute(
-            "DELETE FROM decision WHERE workflow_id=$1",
-            p![req.workflow_id],
-        )
-        .map_err(storage)?;
-        tx.execute(
-            "DELETE FROM workflow_event WHERE workflow_id=$1",
-            p![req.workflow_id],
-        )
-        .map_err(storage)?;
-        tx.execute(
-            "DELETE FROM command_log WHERE workflow_id=$1 AND command_id<>$2",
-            p![req.workflow_id, req.command_id],
-        )
-        .map_err(storage)?;
-        let changed = tx
-            .execute(
-                "DELETE FROM workflow \
-                 WHERE workflow_id=$1 AND owner_id=$2 AND revision=$3",
-                p![req.workflow_id, req.principal_id, req.expected_revision],
-            )
-            .map_err(storage)?;
-        if changed != 1 {
-            return Err(KernelError::RevisionConflict);
-        }
-
-        tx.execute(
-            "INSERT INTO deletion_tombstone \
-             (workflow_id, command_id, deleted_at, final_revision) \
-             VALUES ($1, $2, $3, $4)",
-            p![req.workflow_id, req.command_id, req.now, revision],
-        )
-        .map_err(storage)?;
-        tx.execute(
-            "INSERT INTO command_log \
-             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
-             VALUES ($1, $2, $3, $4, $5, NULL)",
-            p![
-                req.command_id,
-                req.fingerprint,
-                req.workflow_id,
-                req.expected_revision,
-                revision
-            ],
-        )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)?;
-
-        Ok(DeletionOutcome {
-            workflow_id: req.workflow_id,
-            deleted_at: req.now,
-            final_revision: revision,
-            replayed: false,
-        })
+    fn delete_workflow(&self, _req: DeleteRequest) -> Result<DeletionOutcome, KernelError> {
+        // The PostgreSQL adapter has no independent deletion ledger, and a
+        // deletion without one could be resurrected by a restore. Refusing is
+        // the only safe behavior until the ledger is implemented for it.
+        Err(KernelError::DependencyUnavailable(
+            "the PostgreSQL adapter has no durable deletion ledger; \
+             project.delete is refused"
+                .into(),
+        ))
     }
 
     fn transition_project(&self, req: TransitionRequest) -> Result<MutationOutcome, KernelError> {

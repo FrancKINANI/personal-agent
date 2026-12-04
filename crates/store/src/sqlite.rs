@@ -1,7 +1,8 @@
 //! SQLite persistence implementing the transaction/recovery protocol:
 //! `BEGIN IMMEDIATE`, guarded writes, state + event + command log in one commit.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use pad_domain::{
@@ -16,6 +17,8 @@ use pad_kernel::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+
+use crate::ledger::{DeletionLedger, LedgerEntry};
 
 const PRAGMAS: &str = "
 PRAGMA journal_mode=WAL;
@@ -647,28 +650,85 @@ fn load_events(conn: &Connection, workflow_id: &str) -> Result<Vec<WorkflowEvent
 /// A single-writer SQLite store.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    runtime: Mutex<Runtime>,
+}
+
+/// The external durability state: the deletion ledger and the workflows whose
+/// durable deletion intent exists but whose local purge is not yet confirmed.
+struct Runtime {
+    ledger: Option<DeletionLedger>,
+    unavailable: HashSet<String>,
+}
+
+impl Runtime {
+    fn ensure_available(&self, workflow_id: &str) -> Result<(), KernelError> {
+        if self.unavailable.contains(workflow_id) {
+            return Err(KernelError::NotFound);
+        }
+        Ok(())
+    }
 }
 
 impl SqliteStore {
-    /// Open (creating if needed) the database, migrate and verify integrity.
+    /// Open (creating if needed) the database, migrate, verify integrity and
+    /// reapply every deletion the ledger records.
+    ///
+    /// The ledger defaults to `<database>.deletion-ledger` beside the database.
+    /// Before real data it must move to the backup target; the path is
+    /// configurable through `open_with_ledger` and the CLI's `--ledger`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
+        let path = path.as_ref();
+        let ledger = default_ledger_path(path);
+        Self::open_with_ledger(path, Some(ledger.as_path()))
+    }
+
+    /// Open the database with an explicit ledger path.
+    ///
+    /// `None` leaves the store without a ledger, and deletion then fails closed.
+    pub fn open_with_ledger(
+        path: impl AsRef<Path>,
+        ledger: Option<&Path>,
+    ) -> Result<Self, KernelError> {
         let mut conn = Connection::open(path).map_err(storage)?;
         conn.execute_batch(PRAGMAS).map_err(storage)?;
         migrate(&mut conn)?;
         integrity_check(&conn)?;
+        let ledger = ledger.map(DeletionLedger::open).transpose()?;
+        let mut runtime = Runtime {
+            ledger,
+            unavailable: HashSet::new(),
+        };
+        recover(&mut conn, &mut runtime)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            runtime: Mutex::new(runtime),
         })
     }
 
     /// Open an in-memory database (tests).
     pub fn open_in_memory() -> Result<Self, KernelError> {
+        Self::open_memory(None)
+    }
+
+    /// Open an in-memory database with a durable ledger (tests).
+    pub fn open_in_memory_with_ledger(ledger: impl AsRef<Path>) -> Result<Self, KernelError> {
+        Self::open_memory(Some(ledger.as_ref().to_path_buf()))
+    }
+
+    fn open_memory(ledger: Option<PathBuf>) -> Result<Self, KernelError> {
         let mut conn = Connection::open_in_memory().map_err(storage)?;
         conn.execute_batch(PRAGMAS).map_err(storage)?;
         migrate(&mut conn)?;
         integrity_check(&conn)?;
+        let ledger = ledger.map(DeletionLedger::open).transpose()?;
+        let mut runtime = Runtime {
+            ledger,
+            unavailable: HashSet::new(),
+        };
+        recover(&mut conn, &mut runtime)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            runtime: Mutex::new(runtime),
         })
     }
 
@@ -676,6 +736,12 @@ impl SqliteStore {
         self.conn
             .lock()
             .map_err(|_| internal("store mutex poisoned"))
+    }
+
+    fn runtime(&self) -> Result<std::sync::MutexGuard<'_, Runtime>, KernelError> {
+        self.runtime
+            .lock()
+            .map_err(|_| internal("store runtime mutex poisoned"))
     }
 
     /// Number of workflow rows. Used by tests and diagnostics.
@@ -700,8 +766,168 @@ impl SqliteStore {
     }
 }
 
+/// The ledger lives beside the database unless the caller names another path.
+fn default_ledger_path(database: &Path) -> PathBuf {
+    let mut name = database.as_os_str().to_os_string();
+    name.push(".deletion-ledger");
+    PathBuf::from(name)
+}
+
+/// Reapply every deletion the ledger records before the store serves anything.
+///
+/// A completed entry means the purge happened somewhere; a pending entry means
+/// it was authorized and may not have committed. Both are authoritative, so a
+/// restored snapshot cannot resurrect the workflow.
+fn recover(conn: &mut Connection, runtime: &mut Runtime) -> Result<(), KernelError> {
+    let Some(ledger) = runtime.ledger.as_mut() else {
+        return Ok(());
+    };
+    let entries: Vec<LedgerEntry> = ledger.entries().to_vec();
+    for entry in &entries {
+        let deleted_at = entry
+            .completion
+            .as_ref()
+            .map(|completion| completion.deleted_at.clone())
+            .unwrap_or_else(now_rfc3339);
+        let final_revision = entry
+            .completion
+            .as_ref()
+            .map(|completion| completion.final_revision)
+            .unwrap_or(entry.expected_revision);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        finish_deletion(&tx, entry, &deleted_at, final_revision)?;
+        tx.commit().map_err(storage)?;
+        if entry.completion.is_none() {
+            ledger.complete(&entry.command_id, &deleted_at, final_revision)?;
+        }
+    }
+    Ok(())
+}
+
+/// Purge one workflow from a transaction and record its minimal evidence.
+///
+/// The caller decides whether the durable intent is new, replayed or being
+/// reconciled; this function only makes the local outcome match it.
+fn finish_deletion(
+    tx: &Transaction<'_>,
+    entry: &LedgerEntry,
+    deleted_at: &str,
+    final_revision: i64,
+) -> Result<DeletionOutcome, KernelError> {
+    tx.execute(
+        "DELETE FROM task WHERE workflow_id = ?1",
+        params![entry.workflow_id],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM decision WHERE workflow_id = ?1",
+        params![entry.workflow_id],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM workflow_event WHERE workflow_id = ?1",
+        params![entry.workflow_id],
+    )
+    .map_err(storage)?;
+    // The durable intent is the authority: consume a still-pending approval as
+    // evidence even if the original attempt rolled back before doing so.
+    tx.execute(
+        "UPDATE approval SET status = 'consumed' \
+         WHERE workflow_id = ?1 AND action_id = ?2 AND status = 'pending'",
+        params![entry.workflow_id, DELETION_ACTION],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM command_log WHERE workflow_id = ?1 AND command_id <> ?2",
+        params![entry.workflow_id, entry.command_id],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM workflow WHERE workflow_id = ?1",
+        params![entry.workflow_id],
+    )
+    .map_err(storage)?;
+
+    let tombstone: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT command_id, final_revision FROM deletion_tombstone WHERE workflow_id = ?1",
+            params![entry.workflow_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    match tombstone {
+        Some((command_id, revision))
+            if command_id == entry.command_id && revision == final_revision => {}
+        Some((command_id, _)) => {
+            return Err(unavailable(format!(
+                "the ledger and the store disagree about the deletion of {}: \
+                 the tombstone names command {command_id}",
+                entry.workflow_id
+            )));
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO deletion_tombstone \
+                 (workflow_id, command_id, deleted_at, final_revision) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    entry.workflow_id,
+                    entry.command_id,
+                    deleted_at,
+                    final_revision
+                ],
+            )
+            .map_err(storage)?;
+        }
+    }
+
+    let logged: Option<String> = tx
+        .query_row(
+            "SELECT fingerprint FROM command_log WHERE command_id = ?1",
+            params![entry.command_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    match logged {
+        Some(fingerprint) if fingerprint == entry.fingerprint => {}
+        Some(_) => return Err(KernelError::IdempotencyConflict),
+        None => {
+            tx.execute(
+                "INSERT INTO command_log \
+                 (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![
+                    entry.command_id,
+                    entry.fingerprint,
+                    entry.workflow_id,
+                    entry.expected_revision,
+                    final_revision
+                ],
+            )
+            .map_err(storage)?;
+        }
+    }
+
+    Ok(DeletionOutcome {
+        workflow_id: entry.workflow_id.clone(),
+        deleted_at: deleted_at.to_string(),
+        final_revision,
+        replayed: entry.completion.is_some(),
+    })
+}
+
+fn unavailable(message: String) -> KernelError {
+    KernelError::DependencyUnavailable(message)
+}
+
 impl Store for SqliteStore {
     fn add_task(&self, req: TaskAddRequest) -> Result<TaskMutationOutcome, KernelError> {
+        let runtime = self.runtime()?;
+        runtime.ensure_available(&req.workflow_id)?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -909,6 +1135,8 @@ impl Store for SqliteStore {
     }
 
     fn mutate_task(&self, req: TaskMutationRequest) -> Result<TaskMutationOutcome, KernelError> {
+        let runtime = self.runtime()?;
+        runtime.ensure_available(&req.workflow_id)?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1213,6 +1441,8 @@ impl Store for SqliteStore {
     }
 
     fn update_project(&self, req: UpdateRequest) -> Result<MutationOutcome, KernelError> {
+        let runtime = self.runtime()?;
+        runtime.ensure_available(&req.workflow_id)?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1371,6 +1601,8 @@ impl Store for SqliteStore {
     }
 
     fn record_decision(&self, req: RecordDecisionRequest) -> Result<MutationOutcome, KernelError> {
+        let runtime = self.runtime()?;
+        runtime.ensure_available(&req.workflow_id)?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1534,6 +1766,10 @@ impl Store for SqliteStore {
     }
 
     fn issue_approval(&self, req: IssueApprovalRequest) -> Result<ApprovalOutcome, KernelError> {
+        let runtime = self.runtime()?;
+        if let Some(workflow_id) = req.approval.workflow_id.as_deref() {
+            runtime.ensure_available(workflow_id)?;
+        }
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1684,6 +1920,8 @@ impl Store for SqliteStore {
     }
 
     fn delete_workflow(&self, req: DeleteRequest) -> Result<DeletionOutcome, KernelError> {
+        let mut runtime_guard = self.runtime()?;
+        let runtime = &mut *runtime_guard;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1723,11 +1961,61 @@ impl Store for SqliteStore {
                 ));
             };
             tx.commit().map_err(storage)?;
+            if let Some(ledger) = runtime.ledger.as_mut()
+                && ledger
+                    .lookup(&req.command_id)
+                    .is_some_and(|entry| entry.completion.is_none())
+            {
+                // The purge committed but the completion did not; finishing it
+                // now is safe and keeps the ledger from staying pending.
+                let _ = ledger.complete(&req.command_id, &deleted_at, revision.unwrap_or_default());
+            }
             return Ok(DeletionOutcome {
                 workflow_id: workflow_id.unwrap_or_default(),
                 deleted_at,
                 final_revision: revision.unwrap_or_default(),
                 replayed: true,
+            });
+        }
+
+        // A deletion without durable evidence outside this database is refused:
+        // a restore would otherwise resurrect the workflow silently.
+        let recorded = {
+            let ledger = runtime.ledger.as_ref().ok_or_else(|| {
+                unavailable(
+                    "project.delete requires a durable deletion ledger; \
+                     none is configured"
+                        .into(),
+                )
+            })?;
+            ledger.lookup(&req.command_id).cloned()
+        };
+
+        if let Some(entry) = recorded {
+            if entry.fingerprint != req.fingerprint {
+                return Err(KernelError::IdempotencyConflict);
+            }
+            let deleted_at = entry
+                .completion
+                .as_ref()
+                .map(|completion| completion.deleted_at.clone())
+                .unwrap_or_else(now_rfc3339);
+            let final_revision = entry
+                .completion
+                .as_ref()
+                .map(|completion| completion.final_revision)
+                .unwrap_or(entry.expected_revision);
+            let outcome = finish_deletion(&tx, &entry, &deleted_at, final_revision)?;
+            tx.commit().map_err(storage)?;
+            runtime.unavailable.remove(&entry.workflow_id);
+            if entry.completion.is_none()
+                && let Some(ledger) = runtime.ledger.as_mut()
+            {
+                ledger.complete(&entry.command_id, &deleted_at, final_revision)?;
+            }
+            return Ok(DeletionOutcome {
+                replayed: true,
+                ..outcome
             });
         }
 
@@ -1772,71 +2060,46 @@ impl Store for SqliteStore {
             ));
         }
 
-        // Children first: `task` and `decision` hold the only foreign keys.
-        tx.execute(
-            "DELETE FROM task WHERE workflow_id = ?1",
-            params![req.workflow_id],
-        )
-        .map_err(storage)?;
-        tx.execute(
-            "DELETE FROM decision WHERE workflow_id = ?1",
-            params![req.workflow_id],
-        )
-        .map_err(storage)?;
-        tx.execute(
-            "DELETE FROM workflow_event WHERE workflow_id = ?1",
-            params![req.workflow_id],
-        )
-        .map_err(storage)?;
-        // Earlier journal rows die with the workflow; the deletion row below
-        // is the only one that must outlive it.
-        tx.execute(
-            "DELETE FROM command_log WHERE workflow_id = ?1 AND command_id <> ?2",
-            params![req.workflow_id, req.command_id],
-        )
-        .map_err(storage)?;
-        let changed = tx
-            .execute(
-                "DELETE FROM workflow \
-                 WHERE workflow_id = ?1 AND owner_id = ?2 AND revision = ?3",
-                params![req.workflow_id, req.principal_id, req.expected_revision],
-            )
-            .map_err(storage)?;
-        if changed != 1 {
-            return Err(KernelError::RevisionConflict);
+        // The intent is durable before any row is purged. If the ledger cannot
+        // confirm it, the transaction rolls back and the workflow survives.
+        let entry = {
+            let ledger = runtime.ledger.as_mut().ok_or_else(|| {
+                unavailable(
+                    "project.delete requires a durable deletion ledger; \
+                     none is configured"
+                        .into(),
+                )
+            })?;
+            ledger.append_intent(
+                &req.workflow_id,
+                &req.command_id,
+                &req.fingerprint,
+                req.expected_revision,
+                &req.now,
+            )?
+        };
+        // Hide the workflow from concurrent reads before the local commit, and
+        // keep it hidden if the commit fails: the intent is irrevocable.
+        runtime.unavailable.insert(req.workflow_id.clone());
+
+        let outcome = finish_deletion(&tx, &entry, &req.now, revision)?;
+        tx.commit().map_err(storage)?;
+        runtime.unavailable.remove(&req.workflow_id);
+        if let Some(ledger) = runtime.ledger.as_mut() {
+            // The purge is committed. A completion failure leaves a pending
+            // intent that recovery finishes; it must not undo the deletion.
+            let _ = ledger.complete(&req.command_id, &req.now, revision);
         }
 
-        tx.execute(
-            "INSERT INTO deletion_tombstone \
-             (workflow_id, command_id, deleted_at, final_revision) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![req.workflow_id, req.command_id, req.now, revision],
-        )
-        .map_err(storage)?;
-        tx.execute(
-            "INSERT INTO command_log \
-             (command_id, fingerprint, workflow_id, base_revision, new_revision, event_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-            params![
-                req.command_id,
-                req.fingerprint,
-                req.workflow_id,
-                req.expected_revision,
-                revision
-            ],
-        )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)?;
-
         Ok(DeletionOutcome {
-            workflow_id: req.workflow_id,
-            deleted_at: req.now,
-            final_revision: revision,
             replayed: false,
+            ..outcome
         })
     }
 
     fn transition_project(&self, req: TransitionRequest) -> Result<MutationOutcome, KernelError> {
+        let runtime = self.runtime()?;
+        runtime.ensure_available(&req.workflow_id)?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2180,6 +2443,10 @@ impl Store for SqliteStore {
         owner_id: &str,
         workflow_id: &str,
     ) -> Result<Option<Workflow>, KernelError> {
+        let runtime = self.runtime()?;
+        if runtime.unavailable.contains(workflow_id) {
+            return Ok(None);
+        }
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -2190,6 +2457,7 @@ impl Store for SqliteStore {
     }
 
     fn snapshot(&self, owner_id: &str) -> Result<Vec<WorkflowSnapshot>, KernelError> {
+        let runtime = self.runtime()?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -2203,7 +2471,11 @@ impl Store for SqliteStore {
             let rows = statement
                 .query_map(params![owner_id], |row| row.get::<_, String>(0))
                 .map_err(storage)?;
-            rows.collect::<Result<_, _>>().map_err(storage)?
+            rows.collect::<Result<Vec<String>, _>>()
+                .map_err(storage)?
+                .into_iter()
+                .filter(|id| !runtime.unavailable.contains(id))
+                .collect()
         };
         let mut snapshots = Vec::with_capacity(ids.len());
         for id in ids {
@@ -2221,6 +2493,10 @@ impl Store for SqliteStore {
         owner_id: &str,
         workflow_id: &str,
     ) -> Result<Option<Vec<WorkflowEvent>>, KernelError> {
+        let runtime = self.runtime()?;
+        if runtime.unavailable.contains(workflow_id) {
+            return Ok(None);
+        }
         let conn = self.lock()?;
         let owned: bool = conn
             .query_row(
@@ -2240,49 +2516,61 @@ impl Store for SqliteStore {
         &self,
         req: ListRequest,
     ) -> Result<(Vec<Workflow>, Option<String>), KernelError> {
+        let runtime = self.runtime()?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(storage)?;
         let status = req.status.map(status_wire);
-        let mut statement = tx
-            .prepare(
-                "SELECT workflow_id, owner_id, title, objective, completion_criteria, \
-                        status, maximum_data_class, revision, created_at, updated_at \
-                 FROM workflow \
-                 WHERE owner_id = ?1 \
-                   AND (?2 IS NULL OR status = ?2) \
-                   AND (?3 IS NULL OR instr(lower(title), lower(?3)) > 0 \
-                        OR instr(lower(objective), lower(?3)) > 0) \
-                   AND (?4 IS NULL OR workflow_id > ?4) \
-                 ORDER BY workflow_id \
-                 LIMIT ?5",
-            )
-            .map_err(storage)?;
+        let hidden: Vec<String> = runtime.unavailable.iter().cloned().collect();
+        let mut sql = String::from(
+            "SELECT workflow_id, owner_id, title, objective, completion_criteria, \
+                    status, maximum_data_class, revision, created_at, updated_at \
+             FROM workflow \
+             WHERE owner_id = ?1 \
+               AND (?2 IS NULL OR status = ?2) \
+               AND (?3 IS NULL OR instr(lower(title), lower(?3)) > 0 \
+                    OR instr(lower(objective), lower(?3)) > 0) \
+               AND (?4 IS NULL OR workflow_id > ?4)",
+        );
+        if !hidden.is_empty() {
+            sql.push_str(" AND workflow_id NOT IN (");
+            for index in 0..hidden.len() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(&format!("?{}", 6 + index));
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY workflow_id LIMIT ?5");
+        let limit = req.limit + 1;
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![
+            &req.principal_id,
+            &status,
+            &req.text_query,
+            &req.cursor,
+            &limit,
+        ];
+        for workflow_id in &hidden {
+            values.push(workflow_id);
+        }
+        let mut statement = tx.prepare(&sql).map_err(storage)?;
         let rows = statement
-            .query_map(
-                params![
-                    req.principal_id,
-                    status,
-                    req.text_query,
-                    req.cursor,
-                    req.limit + 1
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                    ))
-                },
-            )
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            })
             .map_err(storage)?;
         let raw: Vec<_> = rows.collect::<Result<_, _>>().map_err(storage)?;
         drop(statement);

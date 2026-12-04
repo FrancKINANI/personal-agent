@@ -742,7 +742,9 @@ impl<S: Store> ApplicationService<S> {
                  from the local store."
                     .to_string(),
                 "A content-free tombstone and the deletion receipt remain.".to_string(),
-                "Backups are not purged and no off-host deletion ledger exists yet.".to_string(),
+                "A durable local deletion ledger records the intent before the purge; \
+                 off-host ledger synchronization and backup purge remain gated."
+                    .to_string(),
             ],
             reversibility: "Irreversible in the local store; no restore path is implemented."
                 .to_string(),

@@ -13,8 +13,18 @@ pub struct Harness {
     pub service: ApplicationService<Arc<SqliteStore>>,
 }
 
+#[allow(dead_code)]
 pub fn harness() -> Harness {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("open in-memory store"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let ledger = std::env::temp_dir().join(format!(
+        "pad-harness-ledger-{}-{nanos}.jsonl",
+        std::process::id()
+    ));
+    let store =
+        Arc::new(SqliteStore::open_in_memory_with_ledger(&ledger).expect("open in-memory store"));
     let service = ApplicationService::new(store.clone());
     Harness { store, service }
 }

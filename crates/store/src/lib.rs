@@ -6,9 +6,11 @@
 //! process, and agents/plugins do not access it directly.
 
 pub mod identity;
+mod ledger;
 pub mod postgres;
 pub mod sqlite;
 
 pub use identity::Session;
+pub use ledger::DeletionLedger;
 pub use postgres::PostgresStore;
 pub use sqlite::SqliteStore;

@@ -232,9 +232,10 @@ key and survives the purge as content-free evidence.
   decisions, events, the workflow and its earlier command-log rows in the same
   transaction, and writes the tombstone plus the deletion command-log row with
   `event_id = NULL`. It writes no `project.deleted` event. The consumed
-  approval row survives as content-free evidence of the confirmation. The
-  independent off-host deletion ledger and the backup purge are not part of this
-  local profile.
+  approval row survives as content-free evidence of the confirmation. A durable
+  local deletion ledger records the intent before the purge and is reapplied
+  when a restored snapshot opens; off-host ledger synchronization and the
+  backup purge are not part of this local profile.
 - `approval.issue` is owner-only and revision-guarded: it loads the workflow,
   compares `expected_revision`, inserts the pending approval and appends
   `approval.issued` in one transaction, without changing workflow state. A

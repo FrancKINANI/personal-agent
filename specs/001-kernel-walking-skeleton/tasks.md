@@ -32,9 +32,11 @@ sequence.
 
 **Status**: Create, read, list, revision-guarded updates, project/task
 transitions (including evidence-guarded `project.complete`),
-`decision.record`, `project.export`, `approval.issue`, `project.delete` and
-`archive.create` are implemented in the SQLite and PostgreSQL adapters. Archive
-import is not implemented. Other schema operations remain unsupported.
+`decision.record`, `project.export`, `approval.issue`, `project.delete`,
+`archive.create` and `archive.import` are implemented in the SQLite adapter.
+The PostgreSQL adapter implements the same operations except `project.delete`,
+which it refuses because it has no deletion ledger. Other schema operations
+remain unsupported.
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -222,6 +224,14 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T076 Expose `archive.import --archive <file>` in the CLI, reusing the bounded reader from `archive.inspect`, and print the preflight report.
 - [x] T077 Cover the round trip, preview, digest mismatch, tampered container, collision, replay, forced partial-write failure, non-executable archived approval and owner rebinding; prove each guard by mutation and the whole path through the CLI.
 
+## Phase 21: Independent deletion ledger
+
+- [x] T078 Add `DeletionLedger`: an append-only JSONL file of minimal intents and completions, each flushed and `fsync`ed before returning, with a persisted monotonic sequence and fail-closed parsing.
+- [x] T079 Make `SqliteStore` hold the ledger beside the connection, default it to `<db>.deletion-ledger`, expose `open_with_ledger` / `open_in_memory_with_ledger`, and refuse `project.delete` with `dependency_unavailable` when no ledger is configured.
+- [x] T080 Append the durable intent before the purge and fail closed if it cannot be written; hide the workflow from reads as soon as the intent exists; append the completion after commit.
+- [x] T081 Reapply every ledger entry when a store opens: purge a still-present workflow, write its tombstone and command-log row, consume a pending approval, and complete a still-pending intent.
+- [x] T082 Make the PostgreSQL `delete_workflow` refuse with `dependency_unavailable`, add `--ledger <path>` to the CLI, and cover intent+completion, fail-closed write, restore replay, pending recovery, fingerprint conflict, missing ledger and sequence monotonicity; prove each guard by mutation and the whole path through the CLI.
+
 ---
 
 ## Historical verification record
@@ -345,6 +355,32 @@ workflow; the source owner's id is refused because it does not match the
 session;
 replaying the same command returns `replayed: true`; and a second import with a
 new command id fails with `archive_rejected` naming the colliding workflow.
+
+Current verification after T078-T082:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 123 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
+| contract check | no drift; the ledger adds no wire contract |
+
+The ledger is proven by seven integration tests in
+`crates/store/tests/deletion_ledger.rs`: a deletion writes one intent and one
+completion with the request fingerprint and revision; an unwritable ledger
+refuses the deletion and leaves the workflow, pending approval and journal
+untouched; opening a pre-deletion snapshot with the ledger purges the workflow
+and restores its tombstone and journal row; a pending intent is completed at
+open; a reused command id with another fingerprint is `idempotency_conflict`; a
+store without a ledger refuses to delete; and sequences never repeat.
+
+Each guard is killed by mutation: disabling the durable write, the completion
+record or the recovery pass turns at least one test red. End to end through the
+CLI, `project.delete --ledger ledger.jsonl` prints a completed deletion and
+writes both records; opening a pre-deletion snapshot with the same ledger
+returns an empty list, `not_found` for the workflow, and a restored tombstone;
+and a deletion whose ledger path is unreadable fails with
+`dependency_unavailable` while `project.get` still returns the workflow.
 
 ## Dependencies & Execution Order
 
