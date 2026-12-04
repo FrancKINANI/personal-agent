@@ -1,0 +1,415 @@
+//! Encrypted local backups: a consistent database snapshot plus its deletion
+//! ledger, sealed with a passphrase before it leaves the process.
+//!
+//! The format is deliberately small and self-contained: an eight-byte magic,
+//! a random salt and nonce, then a ChaCha20-Poly1305 ciphertext. The key is
+//! derived with Argon2id, so the backup can travel on a removable medium that
+//! does not inherit the laptop's disk encryption. A restore refuses an existing
+//! target and applies the newest ledger before the database is served.
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::Aead;
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use pad_domain::{KernelError, now_rfc3339};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+use crate::ledger::DeletionLedger;
+use crate::sqlite::SqliteStore;
+
+const MAGIC: &[u8; 8] = b"PADBAK01";
+const FORMAT: &str = "pad-backup/1";
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+const KEY_LEN: usize = 32;
+const TAG_LEN: usize = 16;
+const HEADER_LEN: usize = MAGIC.len() + SALT_LEN + NONCE_LEN;
+
+/// What a backup generation says about its contents. Kept inside the encrypted
+/// payload, so the file itself exposes no names, counts or timestamps.
+#[derive(Debug, Clone)]
+pub struct BackupManifest {
+    pub format: String,
+    pub created_at: String,
+    pub database_sha256: String,
+    pub ledger_sha256: String,
+    pub ledger_sequence: u64,
+}
+
+/// The result of a successful restore.
+#[derive(Debug, Clone)]
+pub struct RestoreOutcome {
+    pub manifest: BackupManifest,
+    /// Workflows still visible after the newest ledger was applied.
+    pub workflows: i64,
+}
+
+/// Write an encrypted backup of `database` and `ledger` to `out`.
+pub fn create_backup(
+    database: &Path,
+    ledger: &Path,
+    out: &Path,
+    passphrase: &str,
+) -> Result<BackupManifest, KernelError> {
+    if out.exists() {
+        return Err(unavailable(format!(
+            "the backup target {} already exists",
+            out.display()
+        )));
+    }
+    // Validate the ledger before copying it: a backup must never carry evidence
+    // the restore path cannot read.
+    let parsed = DeletionLedger::open(ledger)?;
+    let ledger_bytes = if ledger.exists() {
+        std::fs::read(ledger).map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger {} cannot be read: {error}",
+                ledger.display()
+            ))
+        })?
+    } else {
+        Vec::new()
+    };
+
+    let snapshot = temp_path("snapshot");
+    let result = (|| {
+        snapshot_database(database, &snapshot)?;
+        let database_bytes = std::fs::read(&snapshot).map_err(|error| {
+            unavailable(format!(
+                "the database snapshot {} cannot be read: {error}",
+                snapshot.display()
+            ))
+        })?;
+        let manifest = BackupManifest {
+            format: FORMAT.to_string(),
+            created_at: now_rfc3339(),
+            database_sha256: digest(&database_bytes),
+            ledger_sha256: digest(&ledger_bytes),
+            ledger_sequence: parsed.high_water(),
+        };
+        let plaintext = encode(&manifest, &database_bytes, &ledger_bytes)?;
+        let sealed = seal(passphrase, &plaintext)?;
+        write_new(out, &sealed)?;
+        Ok(manifest)
+    })();
+    let _ = std::fs::remove_file(&snapshot);
+    result
+}
+
+/// Restore a backup into an empty location, applying the newest ledger first.
+///
+/// `newest_ledger` is the live ledger when the backup is older than the last
+/// deletion; it must be at least as new as the backup's high-water mark and
+/// contain every intent the backup records. Without it, the ledger embedded in
+/// the backup is used.
+pub fn restore_backup(
+    backup: &Path,
+    database: &Path,
+    ledger: &Path,
+    passphrase: &str,
+    newest_ledger: Option<&Path>,
+) -> Result<RestoreOutcome, KernelError> {
+    if database.exists() || ledger.exists() {
+        return Err(unavailable(format!(
+            "the restore target {} already exists; restore into a clean location",
+            database.display()
+        )));
+    }
+    let sealed = std::fs::read(backup).map_err(|error| {
+        unavailable(format!(
+            "the backup {} cannot be read: {error}",
+            backup.display()
+        ))
+    })?;
+    let plaintext = open(passphrase, &sealed)?;
+    let (manifest, database_bytes, embedded_bytes) = decode(&plaintext)?;
+    if manifest.format != FORMAT {
+        return Err(unavailable(format!(
+            "the backup format {} is not supported",
+            manifest.format
+        )));
+    }
+    if digest(&database_bytes) != manifest.database_sha256 {
+        return Err(unavailable(
+            "the backup database digest does not match".into(),
+        ));
+    }
+    if digest(&embedded_bytes) != manifest.ledger_sha256 {
+        return Err(unavailable(
+            "the backup ledger digest does not match".into(),
+        ));
+    }
+    let embedded = DeletionLedger::from_bytes(ledger.to_path_buf(), &embedded_bytes)?;
+    if embedded.high_water() != manifest.ledger_sequence {
+        return Err(unavailable(
+            "the backup ledger sequence does not match its manifest".into(),
+        ));
+    }
+
+    let chosen = match newest_ledger {
+        Some(path) => {
+            let newer = DeletionLedger::open(path)?;
+            if newer.high_water() < manifest.ledger_sequence {
+                return Err(unavailable(format!(
+                    "the ledger {} is older than the backup ({} < {})",
+                    path.display(),
+                    newer.high_water(),
+                    manifest.ledger_sequence
+                )));
+            }
+            if embedded
+                .entries()
+                .iter()
+                .any(|entry| newer.lookup(&entry.command_id).is_none())
+            {
+                return Err(unavailable(format!(
+                    "the ledger {} does not contain every deletion recorded in the backup",
+                    path.display()
+                )));
+            }
+            std::fs::read(path).map_err(|error| {
+                unavailable(format!(
+                    "the ledger {} cannot be read: {error}",
+                    path.display()
+                ))
+            })?
+        }
+        None => embedded_bytes,
+    };
+
+    write_new(database, &database_bytes)?;
+    if let Err(error) = write_new(ledger, &chosen) {
+        let _ = std::fs::remove_file(database);
+        return Err(error);
+    }
+
+    let restored = SqliteStore::open_with_ledger(database, Some(ledger)).and_then(|store| {
+        // A session or approval that exists in the snapshot was not issued for
+        // this restored instance.
+        store.invalidate_restored_authority()?;
+        store.count_workflows()
+    });
+    match restored {
+        Ok(workflows) => Ok(RestoreOutcome {
+            manifest,
+            workflows,
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_file(database);
+            let _ = std::fs::remove_file(ledger);
+            Err(error)
+        }
+    }
+}
+
+fn snapshot_database(database: &Path, snapshot: &Path) -> Result<(), KernelError> {
+    let conn = Connection::open(database).map_err(|error| {
+        unavailable(format!(
+            "the database {} cannot be opened for backup: {error}",
+            database.display()
+        ))
+    })?;
+    let path = snapshot
+        .to_str()
+        .ok_or_else(|| unavailable("the snapshot path is not UTF-8".into()))?;
+    conn.execute("VACUUM INTO ?1", [path]).map_err(|error| {
+        unavailable(format!(
+            "the database {} cannot be snapshotted: {error}",
+            database.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn encode(
+    manifest: &BackupManifest,
+    database: &[u8],
+    ledger: &[u8],
+) -> Result<Vec<u8>, KernelError> {
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "format": manifest.format,
+        "created_at": manifest.created_at,
+        "database_sha256": manifest.database_sha256,
+        "ledger_sha256": manifest.ledger_sha256,
+        "ledger_sequence": manifest.ledger_sequence,
+    }))
+    .map_err(|error| unavailable(format!("cannot encode the backup manifest: {error}")))?;
+    let mut plaintext =
+        Vec::with_capacity(4 + manifest.len() + 8 + database.len() + 8 + ledger.len());
+    plaintext.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+    plaintext.extend_from_slice(&manifest);
+    plaintext.extend_from_slice(&(database.len() as u64).to_le_bytes());
+    plaintext.extend_from_slice(database);
+    plaintext.extend_from_slice(&(ledger.len() as u64).to_le_bytes());
+    plaintext.extend_from_slice(ledger);
+    Ok(plaintext)
+}
+
+fn decode(plaintext: &[u8]) -> Result<(BackupManifest, Vec<u8>, Vec<u8>), KernelError> {
+    let mut reader = Reader::new(plaintext);
+    let manifest_len = reader.u32()? as usize;
+    let manifest_bytes = reader.take(manifest_len)?;
+    let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)
+        .map_err(|error| unavailable(format!("the backup manifest is corrupt: {error}")))?;
+    let field = |name: &str| {
+        manifest[name]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| unavailable(format!("the backup manifest has no {name}")))
+    };
+    let manifest = BackupManifest {
+        format: field("format")?,
+        created_at: field("created_at")?,
+        database_sha256: field("database_sha256")?,
+        ledger_sha256: field("ledger_sha256")?,
+        ledger_sequence: manifest["ledger_sequence"]
+            .as_u64()
+            .ok_or_else(|| unavailable("the backup manifest has no ledger sequence".into()))?,
+    };
+    let database_len = reader.u64()? as usize;
+    let database = reader.take(database_len)?.to_vec();
+    let ledger_len = reader.u64()? as usize;
+    let ledger = reader.take(ledger_len)?.to_vec();
+    if reader.remaining() != 0 {
+        return Err(unavailable("the backup payload has trailing bytes".into()));
+    }
+    Ok((manifest, database, ledger))
+}
+
+fn seal(passphrase: &str, plaintext: &[u8]) -> Result<Vec<u8>, KernelError> {
+    let salt = random::<SALT_LEN>()?;
+    let nonce = random::<NONCE_LEN>()?;
+    let key = derive_key(passphrase, &salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| unavailable("cannot initialize the backup cipher".into()))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .map_err(|_| unavailable("cannot encrypt the backup".into()))?;
+    let mut sealed = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+    sealed.extend_from_slice(MAGIC);
+    sealed.extend_from_slice(&salt);
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    Ok(sealed)
+}
+
+fn open(passphrase: &str, sealed: &[u8]) -> Result<Vec<u8>, KernelError> {
+    if sealed.len() < HEADER_LEN + TAG_LEN || &sealed[..MAGIC.len()] != MAGIC {
+        return Err(unavailable(
+            "the backup header is corrupt or unknown".into(),
+        ));
+    }
+    let salt = &sealed[MAGIC.len()..MAGIC.len() + SALT_LEN];
+    let nonce = &sealed[MAGIC.len() + SALT_LEN..HEADER_LEN];
+    let ciphertext = &sealed[HEADER_LEN..];
+    let key = derive_key(passphrase, salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| unavailable("cannot initialize the backup cipher".into()))?;
+    cipher
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| unavailable("the backup passphrase is wrong or the file is corrupt".into()))
+}
+
+fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; KEY_LEN], KernelError> {
+    // 19 MiB, 2 passes, 1 lane: the OWASP Argon2id baseline for interactive use.
+    let params = Params::new(19_456, 2, 1, Some(KEY_LEN))
+        .map_err(|error| unavailable(format!("cannot configure the backup key: {error}")))?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = [0u8; KEY_LEN];
+    argon
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|error| unavailable(format!("cannot derive the backup key: {error}")))?;
+    Ok(key)
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+fn random<const N: usize>() -> Result<[u8; N], KernelError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| unavailable(format!("cannot read randomness: {error}")))?;
+    Ok(bytes)
+}
+
+fn temp_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "pad-backup-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| unavailable(format!("cannot create {}: {error}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|error| unavailable(format!("cannot write {}: {error}", path.display())))?;
+    file.sync_all()
+        .map_err(|error| unavailable(format!("cannot flush {}: {error}", path.display())))?;
+    Ok(())
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], KernelError> {
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or_else(|| unavailable("the backup payload length overflows".into()))?;
+        if end > self.bytes.len() {
+            return Err(unavailable("the backup payload is truncated".into()));
+        }
+        let slice = &self.bytes[self.position..end];
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn u32(&mut self) -> Result<u32, KernelError> {
+        let bytes: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| unavailable("the backup payload is truncated".into()))?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn u64(&mut self) -> Result<u64, KernelError> {
+        let bytes: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| unavailable("the backup payload is truncated".into()))?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.position
+    }
+}
+
+fn unavailable(message: String) -> KernelError {
+    KernelError::DependencyUnavailable(message)
+}

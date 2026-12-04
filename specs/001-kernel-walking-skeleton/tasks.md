@@ -232,6 +232,15 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T081 Reapply every ledger entry when a store opens: purge a still-present workflow, write its tombstone and command-log row, consume a pending approval, and complete a still-pending intent.
 - [x] T082 Make the PostgreSQL `delete_workflow` refuse with `dependency_unavailable`, add `--ledger <path>` to the CLI, and cover intent+completion, fail-closed write, restore replay, pending recovery, fingerprint conflict, missing ledger and sequence monotonicity; prove each guard by mutation and the whole path through the CLI.
 
+## Phase 22: Encrypted backup and restore rehearsal
+
+- [x] T083 Add `crates/store/src/backup.rs`: a versioned container with a magic header, random salt and nonce, Argon2id key derivation and ChaCha20-Poly1305 encryption, plus a manifest carrying both blob digests and the ledger high-water sequence.
+- [x] T084 Implement `backup.create`: a `VACUUM INTO` snapshot, the validated ledger, the manifest and both blobs sealed into one file written `0600`; refuse an existing target and write nothing on failure.
+- [x] T085 Implement `backup.restore`: decrypt, verify digests and sequence, refuse a non-clean target, use the embedded ledger or a `--newest-ledger` that is at least as new and contains every embedded intent, apply it by opening the store, and remove partial files on failure.
+- [x] T086 Revoke every session and expire every pending approval after a restore, so a token or confirmation from the snapshot cannot authorize anything.
+- [x] T087 Expose `backup.create` and `backup.restore` in the CLI with passphrases on stdin, `--out`, `--backup` and `--newest-ledger`.
+- [x] T088 Cover the round trip, no plaintext, embedded and newer ledgers, an older ledger refusal, wrong passphrase, tampering, existing target, corrupt ledger and authority invalidation; prove the guards by mutation and rehearse a clean-location restore with timing evidence.
+
 ---
 
 ## Historical verification record
@@ -381,6 +390,32 @@ writes both records; opening a pre-deletion snapshot with the same ledger
 returns an empty list, `not_found` for the workflow, and a restored tombstone;
 and a deletion whose ledger path is unreadable fails with
 `dependency_unavailable` while `project.get` still returns the workflow.
+
+Current verification after T083-T088:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 131 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
+| contract check | no drift; backups add no wire contract |
+
+The encrypted backup is proven by eight integration tests in
+`crates/store/tests/backup.rs`: a round trip restores the workflow into a clean
+directory; the file contains no project title; a crash-window intent is
+completed from the embedded ledger; a newer external ledger purges a workflow
+deleted after the backup while an older ledger is refused; a wrong passphrase
+and a tampered byte are refused; an existing target is refused; the manifest and
+magic header have the expected shape; a corrupt ledger blocks creation; and a
+restore revokes snapshot sessions and expires pending approvals. Disabling the
+external-ledger path, emptying the embedded ledger, or skipping authority
+invalidation each turns at least one test red.
+
+Clean-location rehearsal: a 115,033-byte backup was created in 0.579 s, the
+workflow was deleted, and the restore with the newer ledger completed in
+0.688 s with zero workflows, one tombstone and the deletion journal row; the
+old session was refused. This is a toy-size RTO observation; the physical
+medium and production-size restore remain deployment evidence.
 
 ## Dependencies & Execution Order
 

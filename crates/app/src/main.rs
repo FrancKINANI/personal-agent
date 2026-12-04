@@ -35,7 +35,13 @@ fn usage() -> ExitCode {
          archive.inspect verifies one archive file and needs neither --db nor --command.\n\
          archive.import restores one archive file: --archive <path> with a command\n\
          whose input names mode preview|apply and the file's sha256.\n\
-         --ledger <path> moves the deletion ledger; the default is <db>.deletion-ledger."
+         --ledger <path> moves the deletion ledger; the default is <db>.deletion-ledger.
+\
+         backup.create --db <path> --out <file> encrypts a snapshot and its ledger.
+\
+         backup.restore --backup <file> --db <path> restores into a clean location;
+\
+         --newest-ledger <path> supplies a ledger newer than the backup."
     );
     ExitCode::from(2)
 }
@@ -47,7 +53,9 @@ struct Args {
     command: Option<String>,
     out: Option<String>,
     archive: Option<String>,
+    backup: Option<String>,
     ledger: Option<String>,
+    newest_ledger: Option<String>,
     session: Option<String>,
 }
 
@@ -58,7 +66,9 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut command = None;
     let mut out = None;
     let mut archive = None;
+    let mut backup = None;
     let mut ledger = None;
+    let mut newest_ledger = None;
     let mut session = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -68,7 +78,9 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--command" => command = it.next(),
             "--out" => out = it.next(),
             "--archive" => archive = it.next(),
+            "--backup" => backup = it.next(),
             "--ledger" => ledger = it.next(),
+            "--newest-ledger" => newest_ledger = it.next(),
             "--session" => session = it.next(),
             "-h" | "--help" => return Err(usage()),
             other if !other.starts_with('-') && operation.is_none() => {
@@ -88,7 +100,9 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                backup,
                 ledger,
+                newest_ledger,
                 session,
             }),
             _ => Err(usage()),
@@ -108,11 +122,46 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                backup,
                 ledger,
+                newest_ledger,
                 session,
             }),
             _ => Err(usage()),
         };
+    }
+    // Backups are operational: they read a passphrase from stdin, never a
+    // command file, and they never touch the kernel's command journal.
+    if matches!(
+        operation.as_deref(),
+        Some("backup.create" | "backup.restore")
+    ) {
+        let valid = match (backend.as_str(), db.as_deref()) {
+            ("sqlite", Some(path)) if !path.trim().is_empty() => match operation.as_deref() {
+                Some("backup.create") => {
+                    out.as_deref().is_some_and(|value| !value.trim().is_empty())
+                }
+                _ => backup
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()),
+            },
+            _ => false,
+        };
+        if !valid {
+            return Err(usage());
+        }
+        return Ok(Args {
+            operation: operation.unwrap_or_default(),
+            backend,
+            db,
+            command,
+            out,
+            archive,
+            backup,
+            ledger,
+            newest_ledger,
+            session,
+        });
     }
     // Import reads the untrusted container from a file beside the command.
     if operation.as_deref() == Some("archive.import") {
@@ -127,7 +176,9 @@ fn parse_args() -> Result<Args, ExitCode> {
                     command,
                     out,
                     archive,
+                    backup,
                     ledger,
+                    newest_ledger,
                     session,
                 })
             }
@@ -147,7 +198,9 @@ fn parse_args() -> Result<Args, ExitCode> {
                 command,
                 out,
                 archive,
+                backup,
                 ledger,
+                newest_ledger,
                 session,
             })
         }
@@ -158,7 +211,9 @@ fn parse_args() -> Result<Args, ExitCode> {
             command,
             out,
             archive,
+            backup,
             ledger,
+            newest_ledger,
             session,
         }),
         _ => Err(usage()),
@@ -298,7 +353,7 @@ fn read_secret(what: &str) -> Result<String, String> {
 }
 
 /// Report one identity operation's failure in the same envelope as a command.
-fn identity_failure(operation: &str, error: &pad_domain::KernelError) -> ExitCode {
+fn local_failure(operation: &str, error: &pad_domain::KernelError) -> ExitCode {
     let out = error_envelope(
         Some(""),
         Some(operation),
@@ -329,7 +384,7 @@ fn bootstrap_owner(db: &str) -> ExitCode {
     };
     let store = match SqliteStore::open(db) {
         Ok(store) => store,
-        Err(error) => return identity_failure("owner.bootstrap", &error),
+        Err(error) => return local_failure("owner.bootstrap", &error),
     };
     match store.bootstrap_owner(&passphrase) {
         Ok(principal_id) => {
@@ -343,7 +398,7 @@ fn bootstrap_owner(db: &str) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err(error) => identity_failure("owner.bootstrap", &error),
+        Err(error) => local_failure("owner.bootstrap", &error),
     }
 }
 
@@ -365,7 +420,7 @@ fn open_session(db: &str) -> ExitCode {
     };
     let store = match SqliteStore::open(db) {
         Ok(store) => store,
-        Err(error) => return identity_failure("session.open", &error),
+        Err(error) => return local_failure("session.open", &error),
     };
     match store.open_session(&passphrase) {
         Ok(session) => {
@@ -381,7 +436,7 @@ fn open_session(db: &str) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err(error) => identity_failure("session.open", &error),
+        Err(error) => local_failure("session.open", &error),
     }
 }
 
@@ -406,7 +461,7 @@ fn close_session(db: &str, session: Option<&str>) -> ExitCode {
     };
     let store = match SqliteStore::open(db) {
         Ok(store) => store,
-        Err(error) => return identity_failure("session.close", &error),
+        Err(error) => return local_failure("session.close", &error),
     };
     match store.close_session(&token) {
         Ok(()) => {
@@ -416,7 +471,114 @@ fn close_session(db: &str, session: Option<&str>) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err(error) => identity_failure("session.close", &error),
+        Err(error) => local_failure("session.close", &error),
+    }
+}
+
+/// Write an encrypted backup and print its manifest. The passphrase is read
+/// from stdin; the backup target must not already exist.
+fn backup_create(db: &str, ledger: Option<&str>, out: &str) -> ExitCode {
+    let passphrase = match read_secret("backup passphrase") {
+        Ok(value) => value,
+        Err(message) => {
+            let out = error_envelope(
+                Some(""),
+                Some("backup.create"),
+                "invalid_envelope",
+                &message,
+                false,
+            );
+            println!("{out}");
+            return ExitCode::from(1);
+        }
+    };
+    let ledger = ledger
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pad_store::default_ledger_path(std::path::Path::new(db)));
+    match pad_store::backup::create_backup(
+        std::path::Path::new(db),
+        &ledger,
+        std::path::Path::new(out),
+        &passphrase,
+    ) {
+        Ok(manifest) => {
+            let bytes = std::fs::metadata(out).map(|meta| meta.len()).unwrap_or(0);
+            println!(
+                "{}",
+                json!({
+                    "status": "created",
+                    "operation": "backup.create",
+                    "backup": {
+                        "path": out,
+                        "bytes": bytes,
+                        "format": manifest.format,
+                        "created_at": manifest.created_at,
+                        "database_sha256": manifest.database_sha256,
+                        "ledger_sha256": manifest.ledger_sha256,
+                        "ledger_sequence": manifest.ledger_sequence,
+                    }
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => local_failure("backup.create", &error),
+    }
+}
+
+/// Restore an encrypted backup into a clean location. A newer ledger may be
+/// supplied when deletions happened after the backup was written.
+fn backup_restore(
+    backup: &str,
+    db: &str,
+    ledger: Option<&str>,
+    newest_ledger: Option<&str>,
+) -> ExitCode {
+    let passphrase = match read_secret("backup passphrase") {
+        Ok(value) => value,
+        Err(message) => {
+            let out = error_envelope(
+                Some(""),
+                Some("backup.restore"),
+                "invalid_envelope",
+                &message,
+                false,
+            );
+            println!("{out}");
+            return ExitCode::from(1);
+        }
+    };
+    let ledger = ledger
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pad_store::default_ledger_path(std::path::Path::new(db)));
+    let newest = newest_ledger.map(std::path::Path::new);
+    match pad_store::backup::restore_backup(
+        std::path::Path::new(backup),
+        std::path::Path::new(db),
+        &ledger,
+        &passphrase,
+        newest,
+    ) {
+        Ok(outcome) => {
+            println!(
+                "{}",
+                json!({
+                    "status": "restored",
+                    "operation": "backup.restore",
+                    "database": db,
+                    "ledger": ledger,
+                    "backup": {
+                        "format": outcome.manifest.format,
+                        "created_at": outcome.manifest.created_at,
+                        "database_sha256": outcome.manifest.database_sha256,
+                        "ledger_sha256": outcome.manifest.ledger_sha256,
+                        "ledger_sequence": outcome.manifest.ledger_sequence,
+                    },
+                    "workflows": outcome.workflows,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => local_failure("backup.restore", &error),
     }
 }
 
@@ -425,6 +587,21 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(code) => return code,
     };
+    if args.operation == "backup.create" {
+        return backup_create(
+            args.db.as_deref().expect("validated by the parser"),
+            args.ledger.as_deref(),
+            args.out.as_deref().expect("validated by the parser"),
+        );
+    }
+    if args.operation == "backup.restore" {
+        return backup_restore(
+            args.backup.as_deref().expect("validated by the parser"),
+            args.db.as_deref().expect("validated by the parser"),
+            args.ledger.as_deref(),
+            args.newest_ledger.as_deref(),
+        );
+    }
     if args.operation == "archive.inspect" {
         return inspect_archive(args.archive.as_deref().expect("validated by the parser"));
     }

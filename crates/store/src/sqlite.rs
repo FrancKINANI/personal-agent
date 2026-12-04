@@ -744,6 +744,28 @@ impl SqliteStore {
             .map_err(|_| internal("store runtime mutex poisoned"))
     }
 
+    /// Revoke every live session and expire every pending approval after a
+    /// restore. A token or confirmation found in a backup was not issued for
+    /// the restored instance and must never authorize anything.
+    pub fn invalidate_restored_authority(&self) -> Result<(), KernelError> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let now = now_rfc3339();
+        tx.execute(
+            "UPDATE session SET revoked_at = ?1 WHERE revoked_at IS NULL",
+            params![now],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "UPDATE approval SET status = 'expired' WHERE status = 'pending'",
+            [],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)
+    }
+
     /// Number of workflow rows. Used by tests and diagnostics.
     pub fn count_workflows(&self) -> Result<i64, KernelError> {
         self.lock()?
@@ -767,7 +789,7 @@ impl SqliteStore {
 }
 
 /// The ledger lives beside the database unless the caller names another path.
-fn default_ledger_path(database: &Path) -> PathBuf {
+pub fn default_ledger_path(database: &Path) -> PathBuf {
     let mut name = database.as_os_str().to_os_string();
     name.push(".deletion-ledger");
     PathBuf::from(name)

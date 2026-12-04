@@ -46,84 +46,87 @@ impl DeletionLedger {
     /// evidence is uncertain would risk resurrecting deleted data.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, KernelError> {
         let path = path.into();
-        let mut entries: Vec<LedgerEntry> = Vec::new();
-        if path.exists() {
-            let text = std::fs::read_to_string(&path).map_err(|error| {
+        let bytes = if path.exists() {
+            std::fs::read(&path).map_err(|error| {
                 unavailable(format!(
                     "the deletion ledger {} cannot be read: {error}",
                     path.display()
                 ))
-            })?;
-            for (index, line) in text.lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
+            })?
+        } else {
+            Vec::new()
+        };
+        Self::from_bytes(path, &bytes)
+    }
+
+    /// Parse ledger bytes that came from somewhere other than `path`, such as
+    /// the ledger embedded in a backup.
+    pub(crate) fn from_bytes(path: PathBuf, bytes: &[u8]) -> Result<Self, KernelError> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| corrupt(&path, 1, &format!("the ledger is not UTF-8: {error}")))?;
+        let mut entries: Vec<LedgerEntry> = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: Value = serde_json::from_str(line)
+                .map_err(|error| corrupt(&path, index + 1, &format!("not JSON: {error}")))?;
+            match record["kind"].as_str() {
+                Some("intent") => {
+                    let entry = parse_intent(&path, index + 1, &record)?;
+                    if entries
+                        .iter()
+                        .any(|existing| existing.command_id == entry.command_id)
+                    {
+                        return Err(corrupt(
+                            &path,
+                            index + 1,
+                            "the command id is recorded twice",
+                        ));
+                    }
+                    if entries
+                        .iter()
+                        .any(|existing| existing.sequence == entry.sequence)
+                    {
+                        return Err(corrupt(&path, index + 1, "the sequence is recorded twice"));
+                    }
+                    entries.push(entry);
                 }
-                let record: Value = serde_json::from_str(line)
-                    .map_err(|error| corrupt(&path, index + 1, &format!("not JSON: {error}")))?;
-                match record["kind"].as_str() {
-                    Some("intent") => {
-                        let entry = parse_intent(&path, index + 1, &record)?;
-                        if entries
-                            .iter()
-                            .any(|existing| existing.command_id == entry.command_id)
-                        {
-                            return Err(corrupt(
-                                &path,
-                                index + 1,
-                                "the command id is recorded twice",
-                            ));
-                        }
-                        if entries
-                            .iter()
-                            .any(|existing| existing.sequence == entry.sequence)
-                        {
-                            return Err(corrupt(
-                                &path,
-                                index + 1,
-                                "the sequence is recorded twice",
-                            ));
-                        }
-                        entries.push(entry);
-                    }
-                    Some("completion") => {
-                        let sequence = record["sequence"].as_u64().ok_or_else(|| {
-                            corrupt(&path, index + 1, "the completion has no sequence")
+                Some("completion") => {
+                    let sequence = record["sequence"].as_u64().ok_or_else(|| {
+                        corrupt(&path, index + 1, "the completion has no sequence")
+                    })?;
+                    let command_id = record["command_id"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            corrupt(&path, index + 1, "the completion has no command id")
+                        })?
+                        .to_string();
+                    let deleted_at = record["deleted_at"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            corrupt(&path, index + 1, "the completion has no timestamp")
+                        })?
+                        .to_string();
+                    let final_revision = record["final_revision"].as_i64().ok_or_else(|| {
+                        corrupt(&path, index + 1, "the completion has no revision")
+                    })?;
+                    let entry = entries
+                        .iter_mut()
+                        .find(|entry| entry.sequence == sequence && entry.command_id == command_id)
+                        .ok_or_else(|| {
+                            corrupt(&path, index + 1, "the completion names no recorded intent")
                         })?;
-                        let command_id = record["command_id"]
-                            .as_str()
-                            .ok_or_else(|| {
-                                corrupt(&path, index + 1, "the completion has no command id")
-                            })?
-                            .to_string();
-                        let deleted_at = record["deleted_at"]
-                            .as_str()
-                            .ok_or_else(|| {
-                                corrupt(&path, index + 1, "the completion has no timestamp")
-                            })?
-                            .to_string();
-                        let final_revision =
-                            record["final_revision"].as_i64().ok_or_else(|| {
-                                corrupt(&path, index + 1, "the completion has no revision")
-                            })?;
-                        let entry = entries
-                            .iter_mut()
-                            .find(|entry| {
-                                entry.sequence == sequence && entry.command_id == command_id
-                            })
-                            .ok_or_else(|| {
-                                corrupt(&path, index + 1, "the completion names no recorded intent")
-                            })?;
-                        if entry.completion.is_some() {
-                            return Err(corrupt(&path, index + 1, "the intent is completed twice"));
-                        }
-                        entry.completion = Some(Completion {
-                            deleted_at,
-                            final_revision,
-                        });
+                    if entry.completion.is_some() {
+                        return Err(corrupt(&path, index + 1, "the intent is completed twice"));
                     }
-                    _ => {
-                        return Err(corrupt(&path, index + 1, "the record kind is unknown"));
-                    }
+                    entry.completion = Some(Completion {
+                        deleted_at,
+                        final_revision,
+                    });
+                }
+                _ => {
+                    return Err(corrupt(&path, index + 1, "the record kind is unknown"));
                 }
             }
         }
@@ -138,6 +141,15 @@ impl DeletionLedger {
             entries,
             next_sequence,
         })
+    }
+
+    /// The highest recorded sequence, or zero for an empty ledger.
+    pub fn high_water(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|entry| entry.sequence)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn entries(&self) -> &[LedgerEntry] {

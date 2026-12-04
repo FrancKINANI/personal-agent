@@ -310,3 +310,60 @@ store reapplies the ledger at open and the list is empty, while
 `deletion_tombstone` and the deletion journal row are present. Pointing
 `--ledger` at a path that cannot be written (for example a directory) fails the
 deletion with `dependency_unavailable` and leaves the workflow intact.
+
+## 13. Encrypted backup and clean-location restore
+
+A backup is one client-side encrypted file holding a consistent database
+snapshot and its deletion ledger. Create a fresh workflow, approve its
+deletion, then back up before deleting:
+
+```bash
+ledger="$db.deletion-ledger"
+backupdir=$(mktemp -d)
+cat > /tmp/backup-create.json <<JSON
+{
+  "command_version": "1.0",
+  "command_id": "cmd-backup-create",
+  "request_id": "req-backup-create",
+  "principal_id": "$OWNER",
+  "operation": "project.create",
+  "workflow_id": null,
+  "expected_revision": null,
+  "input": {
+    "title": "Backup demo",
+    "objective": "Prove the encrypted backup.",
+    "completion_criteria": ["done"],
+    "maximum_data_class": "D1"
+  },
+  "source_refs": [],
+  "trace_id": "trace-backup-create"
+}
+JSON
+WF2=$(cargo run -q -p pad-app -- project.create --db "$db" \
+  --command /tmp/backup-create.json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["workflow_id"])')
+printf '%s' "$pass" | cargo run -q -p pad-app -- backup.create \
+  --db "$db" --ledger "$ledger" --out "$backupdir/instance.padbak"
+```
+
+Expected: `status: created`, a `pad-backup/1` manifest with both SHA-256
+digests, `ledger_sequence: 0`, and a `0600` file. `strings
+"$backupdir/instance.padbak"` does not contain the project title. Issue an
+approval for `$WF2` as in section 12, delete it with the same `$ledger`, then
+restore the backup into an empty directory and supply the newer ledger:
+
+```bash
+printf '%s' "$pass" | cargo run -q -p pad-app -- backup.restore \
+  --backup "$backupdir/instance.padbak" \
+  --db "$backupdir/restored.db" \
+  --ledger "$backupdir/restored-ledger.jsonl" \
+  --newest-ledger "$ledger"
+```
+
+Expected: `status: restored`, `workflows: 0`, and a restored database with one
+`deletion_tombstone` and the deletion journal row: the backup predates the
+deletion, but the newer ledger is applied before serving. A wrong passphrase, a
+tampered file, an existing target, or a ledger older than the backup's
+high-water mark is refused with `dependency_unavailable`. Sessions and pending
+approvals found in the backup are revoked or expired; open a new session on the
+restored database to read it.
