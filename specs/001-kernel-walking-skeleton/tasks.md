@@ -258,6 +258,7 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T098 Raise the owner and backup passphrase floors to 15 characters (NIST SP 800-63B-4 single-factor floor) and document the residual offline-attack and custody assumptions.
 - [x] T099 Document the local tamper model: the ledger is logically append-only but not cryptographically tamper-evident against a local write adversary.
 - [x] T100 Pin the deployed entry point with integration tests that run the real binary: a command without a session is refused before its file is read, and a foreign backend is refused because it has no session store.
+- [x] T101 Record the selected backup medium profile: a dedicated USB 3.2 Gen 2 SSD (500 GB–1 TB) encrypted with LUKS2, mounted on demand, with a 30-day generation layout; purchase, device verification and the off-host ledger mirror remain open.
 
 ---
 
