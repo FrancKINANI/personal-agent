@@ -87,7 +87,7 @@ fn a_deletion_records_a_durable_intent_then_a_completion() {
     let ledger = ledger_path(&dir);
     let store =
         std::sync::Arc::new(SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -143,7 +143,7 @@ fn a_deletion_fails_closed_when_the_ledger_cannot_be_written() {
     let ledger = ledger_path(&dir);
     let store =
         std::sync::Arc::new(SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -198,7 +198,7 @@ fn a_restore_reapplies_the_ledger_before_serving() {
     let ledger = ledger_path(&dir);
     let store =
         std::sync::Arc::new(SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -263,7 +263,7 @@ fn a_pending_intent_is_finished_when_the_store_opens() {
     let ledger = ledger_path(&dir);
     let store =
         std::sync::Arc::new(SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -322,7 +322,7 @@ fn a_recorded_command_with_another_fingerprint_is_refused() {
     let ledger = ledger_path(&dir);
     let store =
         std::sync::Arc::new(SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -348,7 +348,7 @@ fn a_recorded_command_with_another_fingerprint_is_refused() {
     let store = std::sync::Arc::new(
         SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("reopen store"),
     );
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -377,7 +377,7 @@ fn a_recorded_command_with_another_fingerprint_is_refused() {
 #[test]
 fn a_store_without_a_ledger_refuses_to_delete() {
     let store = std::sync::Arc::new(SqliteStore::open_in_memory().expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -413,7 +413,7 @@ fn sequences_never_repeat_across_deletions() {
     let ledger = ledger_path(&dir);
     let store =
         std::sync::Arc::new(SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,

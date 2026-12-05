@@ -80,7 +80,7 @@ fn approve(service: &ApplicationService<Arc<SqliteStore>>, workflow_id: &str) ->
 fn a_backup_round_trips_to_a_clean_location() {
     let dir = temp_dir("roundtrip");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -129,7 +129,7 @@ fn a_backup_round_trips_to_a_clean_location() {
 fn a_backup_applies_its_own_ledger_when_the_snapshot_predates_a_deletion() {
     let dir = temp_dir("embedded");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -192,7 +192,7 @@ fn a_backup_applies_its_own_ledger_when_the_snapshot_predates_a_deletion() {
 fn a_newer_external_ledger_is_applied_and_an_older_one_is_refused() {
     let dir = temp_dir("external");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -265,7 +265,7 @@ fn a_newer_external_ledger_is_applied_and_an_older_one_is_refused() {
 fn restoring_without_acknowledging_the_embedded_ledger_is_refused() {
     let dir = temp_dir("embedded");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -307,7 +307,7 @@ fn restoring_without_acknowledging_the_embedded_ledger_is_refused() {
 fn a_wrong_passphrase_or_a_tampered_backup_is_refused() {
     let dir = temp_dir("tamper");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -365,7 +365,7 @@ fn a_restore_invalidates_sessions_and_pending_approvals() {
     let session = store
         .open_session("correct horse battery staple")
         .expect("session");
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -418,7 +418,7 @@ fn a_restore_invalidates_sessions_and_pending_approvals() {
 fn a_restore_refuses_to_overwrite_an_existing_target() {
     let dir = temp_dir("exists");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -441,7 +441,7 @@ fn a_restore_refuses_to_overwrite_an_existing_target() {
 fn the_manifest_describes_the_encrypted_container() {
     let dir = temp_dir("manifest");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -468,7 +468,7 @@ fn the_manifest_describes_the_encrypted_container() {
 fn a_short_backup_passphrase_is_refused() {
     let dir = temp_dir("short");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -487,10 +487,99 @@ fn a_short_backup_passphrase_is_refused() {
 }
 
 #[test]
+fn a_concurrent_deletion_never_leaves_a_backup_without_evidence() {
+    use std::thread;
+
+    // A stress check, not a deterministic interleaving: whichever side wins, a
+    // backup whose snapshot no longer shows the workflow must carry the ledger
+    // record that explains where it went.
+    for _ in 0..4 {
+        let dir = temp_dir("concurrent-evidence");
+        let (store, db, ledger) = store_at(&dir);
+        let service = ApplicationService::unauthenticated(store.clone());
+        let h = Harness {
+            store: store.clone(),
+            service,
+        };
+        let workflow_id = create_with_history(&h, "own", "owner-0001");
+        let approval = approve(&h.service, &workflow_id);
+        drop(h);
+
+        let deleter = {
+            let store = store.clone();
+            let workflow_id = workflow_id.clone();
+            let approval = approval.clone();
+            thread::spawn(move || {
+                let command = delete_command("cmd-race", &workflow_id, &approval);
+                ApplicationService::unauthenticated(store).execute(&command)
+            })
+        };
+        let backer = {
+            let db = db.clone();
+            let ledger = ledger.clone();
+            let backup = dir.join("race.padbak");
+            thread::spawn(move || create_backup(&db, &ledger, &backup, "backup passphrase"))
+        };
+
+        deleter.join().expect("delete thread").expect("delete");
+        backer.join().expect("backup thread").expect("backup");
+
+        let restored_dir = dir.join("restored");
+        std::fs::create_dir_all(&restored_dir).expect("restored dir");
+        let outcome = restore_backup(
+            &dir.join("race.padbak"),
+            &restored_dir.join("pad.db"),
+            &restored_dir.join("ledger.jsonl"),
+            "backup passphrase",
+            None,
+            true,
+        )
+        .expect("restore");
+        if outcome.workflows == 0 {
+            assert!(
+                outcome.manifest.ledger_sequence >= 1,
+                "a backup with no workflow must record why it is gone"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_backup_above_the_size_limit_is_refused_before_reading() {
+    let dir = temp_dir("oversize");
+    let backup = dir.join("big.padbak");
+    // A sparse file is large by metadata but costs no disk blocks; the length
+    // check must reject it before the file is read into memory.
+    let file = std::fs::File::create(&backup).expect("create sparse backup");
+    file.set_len((1u64 << 30) + 1).expect("make it oversize");
+    drop(file);
+
+    let target = dir.join("target");
+    std::fs::create_dir_all(&target).expect("target");
+    let target_db = target.join("pad.db");
+    let target_ledger = target.join("ledger.jsonl");
+    let refused = restore_backup(
+        &backup,
+        &target_db,
+        &target_ledger,
+        "backup passphrase",
+        None,
+        true,
+    );
+    match refused {
+        Err(KernelError::DependencyUnavailable(message)) => {
+            assert!(message.contains("above the"), "got {message}")
+        }
+        other => panic!("an oversize backup must be refused before reading, got {other:?}"),
+    }
+    assert!(!target_db.exists());
+}
+
+#[test]
 fn a_failed_backup_leaves_no_target() {
     let dir = temp_dir("failed-create");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,
@@ -514,7 +603,7 @@ fn a_failed_backup_leaves_no_target() {
 fn a_backup_with_a_corrupt_ledger_is_refused() {
     let dir = temp_dir("corrupt");
     let (store, db, ledger) = store_at(&dir);
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     let h = Harness {
         store: store.clone(),
         service,

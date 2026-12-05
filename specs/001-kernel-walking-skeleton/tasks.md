@@ -249,6 +249,15 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T092 Check the backend and session token before reading the command file, cap the command read at 1 MiB, and run the PostgreSQL adapter test in CI against a disposable loopback database.
 - [x] T093 Ignore and repair an uncommitted trailing ledger fragment so a failed append cannot stop the store from opening.
 
+## Phase 24: Second-audit hardening of authority and backup
+
+- [x] T094 Rename `ApplicationService::new` to `ApplicationService::unauthenticated`, so a deployed entry point has no neutral default constructor and the only production path is `authenticated`.
+- [x] T095 Publish the sealed backup and restored files with an atomic hard link, which refuses an existing target without a race; a filesystem without hard links falls back to a checked rename under the single-owner assumption. A concurrent-publish unit test proves exactly one winner.
+- [x] T096 Read the deletion ledger after the database snapshot, so a concurrent deletion cannot leave a backup with no workflow and no evidence; a stress test races the two operations and asserts the invariant.
+- [x] T097 Cap the snapshot and the backup file at 1 GiB and refuse an oversize backup before reading it, because the local profile seals the whole payload in memory.
+- [x] T098 Raise the owner and backup passphrase floors to 15 characters (NIST SP 800-63B-4 single-factor floor) and document the residual offline-attack and custody assumptions.
+- [x] T099 Document the local tamper model: the ledger is logically append-only but not cryptographically tamper-evident against a local write adversary.
+
 ---
 
 ## Historical verification record
@@ -404,11 +413,11 @@ Current verification after T083-T088:
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 136 tests passed, 0 failed; the PostgreSQL integration test runs in CI against a disposable loopback database |
+| `cargo test --workspace` | 139 tests passed, 0 failed; the PostgreSQL integration test runs in CI against a disposable loopback database |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
 | contract check | no drift; backups add no wire contract |
 
-The encrypted backup is proven by eleven integration tests in
+The encrypted backup is proven by thirteen integration tests in
 `crates/store/tests/backup.rs`: a round trip restores the workflow into a clean
 directory; the file contains no project title; a crash-window intent is
 completed from the embedded ledger; a newer external ledger purges a workflow
@@ -416,7 +425,9 @@ deleted after the backup while an older ledger is refused; a wrong passphrase
 and a tampered byte are refused; an existing target is refused; the manifest and
 magic header have the expected shape; a corrupt ledger blocks creation; a short passphrase
 is refused; an unacknowledged embedded ledger is refused; a failed write leaves no
-target; and a restore revokes snapshot sessions and expires pending approvals.
+target; an oversize backup is refused before it is read; a deletion raced
+against a backup never leaves a backup without an evidence record; and a restore
+revokes snapshot sessions and expires pending approvals.
 Disabling the external-ledger path, emptying the embedded ledger, skipping
 authority invalidation, removing the ledger lock, or dropping the passphrase
 floor each turns at least one test red.

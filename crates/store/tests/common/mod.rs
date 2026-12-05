@@ -25,7 +25,7 @@ pub fn harness() -> Harness {
     ));
     let store =
         Arc::new(SqliteStore::open_in_memory_with_ledger(&ledger).expect("open in-memory store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     Harness { store, service }
 }
 

@@ -215,7 +215,7 @@ fn decision_event_records_the_trace_and_event_type() {
     let path = std::env::temp_dir().join(format!("pad-decisions-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = std::sync::Arc::new(SqliteStore::open(&path).expect("open file store"));
-    let service = ApplicationService::new(store);
+    let service = ApplicationService::unauthenticated(store);
     let workflow_id = service
         .execute(&create_command("cmd-1", "Alpha"))
         .expect("create")

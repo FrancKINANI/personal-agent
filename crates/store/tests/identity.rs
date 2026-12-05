@@ -65,7 +65,7 @@ fn a_second_bootstrap_is_refused_and_keeps_the_first_owner() {
 fn a_weak_passphrase_is_refused_before_anything_is_stored() {
     let store = SqliteStore::open_in_memory().expect("store");
     match store.bootstrap_owner("short") {
-        Err(KernelError::Forbidden(reason)) => assert!(reason.contains("12"), "{reason}"),
+        Err(KernelError::Forbidden(reason)) => assert!(reason.contains("15"), "{reason}"),
         other => panic!("a weak passphrase must be refused, got {other:?}"),
     }
     // Nothing was half-written: a real passphrase still bootstraps.
@@ -156,6 +156,16 @@ fn a_session_proves_one_principal_and_the_service_enforces_it() {
     let anonymous = ApplicationService::authenticated(store.clone(), store.clone(), "");
     assert!(matches!(
         anonymous.execute(&command(&owner)),
+        Err(KernelError::Unauthenticated(_))
+    ));
+
+    // A command with an invalid version and an empty payload still stops at the
+    // gate: identity is checked before the envelope is read.
+    let mut broken = command(&owner);
+    broken.command_version = "0.0".to_string();
+    broken.input = json!({});
+    assert!(matches!(
+        anonymous.execute(&broken),
         Err(KernelError::Unauthenticated(_))
     ));
 

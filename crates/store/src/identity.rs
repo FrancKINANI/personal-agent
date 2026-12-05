@@ -19,7 +19,10 @@ use crate::sqlite::SqliteStore;
 
 /// A passphrase shorter than this is refused at bootstrap: the only defence
 /// against offline guessing is the hash, and that starts with enough entropy.
-pub const MIN_PASSPHRASE_CHARS: usize = 12;
+/// NIST SP 800-63B-4 sets 15 characters as the floor for a single-factor
+/// memorized secret. The local profile has no second factor, so it uses that
+/// floor rather than the older 8-character minimum.
+pub const MIN_PASSPHRASE_CHARS: usize = 15;
 
 /// Upper bound on the passphrase, so a hostile stdin cannot make the setup path
 /// hash an unbounded input.

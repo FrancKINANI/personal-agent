@@ -2660,7 +2660,7 @@ mod tests {
     #[test]
     fn lifecycle_commands_follow_the_allowed_path_and_emit_named_events() {
         let store = Arc::new(SqliteStore::open_in_memory().expect("open store"));
-        let service = ApplicationService::new(Arc::clone(&store));
+        let service = ApplicationService::unauthenticated(Arc::clone(&store));
         let create: KernelCommand = serde_json::from_value(json!({
             "command_version": "1.0",
             "command_id": "cmd-create",

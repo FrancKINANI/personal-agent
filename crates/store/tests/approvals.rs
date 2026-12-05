@@ -136,7 +136,7 @@ fn delete_consumes_the_approval_once_and_keeps_it_as_evidence() {
     let path = temp_database("approval-consume");
     let _ = std::fs::remove_file(&path);
     let store = std::sync::Arc::new(SqliteStore::open(&path).expect("open file store"));
-    let service = ApplicationService::new(store);
+    let service = ApplicationService::unauthenticated(store);
     let workflow_id = service
         .execute(&create_command("cmd-1", "Alpha"))
         .expect("create")
@@ -279,7 +279,7 @@ fn an_expired_approval_is_refused() {
     let path = temp_database("approval-expired");
     let _ = std::fs::remove_file(&path);
     let store = std::sync::Arc::new(SqliteStore::open(&path).expect("open file store"));
-    let service = ApplicationService::new(store);
+    let service = ApplicationService::unauthenticated(store);
     let workflow_id = service
         .execute(&create_command("cmd-1", "Alpha"))
         .expect("create")

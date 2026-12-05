@@ -1811,7 +1811,7 @@ mod tests {
         let url = std::env::var("PAD_TEST_POSTGRES_URL")
             .expect("set PAD_TEST_POSTGRES_URL to a disposable PostgreSQL database");
         let store = Arc::new(PostgresStore::connect(&url).expect("connect to PostgreSQL"));
-        let service = ApplicationService::new(Arc::clone(&store));
+        let service = ApplicationService::unauthenticated(Arc::clone(&store));
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock")

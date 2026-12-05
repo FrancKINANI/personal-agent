@@ -40,7 +40,8 @@ fn command(class: &str, origin: Value, extensions: Option<Value>) -> Value {
 
 fn execute(value: Value) -> Result<pad_kernel::CommandResult, KernelError> {
     let store = SqliteStore::open_in_memory().expect("open store");
-    ApplicationService::new(store).execute(&serde_json::from_value(value).expect("command"))
+    ApplicationService::unauthenticated(store)
+        .execute(&serde_json::from_value(value).expect("command"))
 }
 
 #[test]
@@ -49,7 +50,7 @@ fn complete_agent_origin_is_persisted_on_the_audit_event() {
     let _ = std::fs::remove_file(&path);
 
     let store = SqliteStore::open(&path).expect("open file store");
-    let service = ApplicationService::new(store);
+    let service = ApplicationService::unauthenticated(store);
     service
         .execute(
             &serde_json::from_value(command(
@@ -86,7 +87,7 @@ fn complete_agent_origin_is_persisted_on_the_audit_event() {
 #[test]
 fn incomplete_non_owner_origin_is_refused_before_persistence() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("open store"));
-    let service = ApplicationService::new(store.clone());
+    let service = ApplicationService::unauthenticated(store.clone());
     for origin in [
         json!({"actor_type": "agent", "actor_id": "agent-x"}),
         json!({"actor_type": "module", "actor_version": "1.0.0"}),

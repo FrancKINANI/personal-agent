@@ -356,13 +356,17 @@ fn assert_session(gate: &Gate, cmd: &KernelCommand) -> Result<(), KernelError> {
 }
 
 impl<S: Store> ApplicationService<S> {
-    pub fn new(store: S) -> Self {
+    /// Build a service with no session gate. This deliberately has an alarming
+    /// name: it is for in-process tests and trusted internal composition only,
+    /// never for a deployed entry point. The composition root must use
+    /// [`ApplicationService::authenticated`].
+    pub fn unauthenticated(store: S) -> Self {
         Self { store, gate: None }
     }
 
     /// Build a service that refuses any command whose principal the presented
-    /// token does not prove. The composition root uses this; in-process tests
-    /// use [`ApplicationService::new`] and exercise policy directly.
+    /// token does not prove. This is the only constructor a real entry point may
+    /// use; without it, `execute` runs with no caller check at all.
     pub fn authenticated(
         store: S,
         authority: std::sync::Arc<dyn crate::SessionAuthority>,

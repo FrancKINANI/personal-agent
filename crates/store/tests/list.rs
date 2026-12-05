@@ -6,7 +6,9 @@ use pad_store::SqliteStore;
 use serde_json::{Value, json};
 
 fn service() -> ApplicationService<SqliteStore> {
-    ApplicationService::new(SqliteStore::open_in_memory().expect("open in-memory store"))
+    ApplicationService::unauthenticated(
+        SqliteStore::open_in_memory().expect("open in-memory store"),
+    )
 }
 
 fn list_command(command_id: &str, principal_id: &str, input: Value) -> KernelCommand {

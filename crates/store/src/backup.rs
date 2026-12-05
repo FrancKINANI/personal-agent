@@ -10,6 +10,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::Aead;
@@ -28,6 +29,10 @@ const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = MAGIC.len() + SALT_LEN + NONCE_LEN;
+/// The local profile seals the whole snapshot in memory. A ceiling keeps a
+/// hostile or runaway file from exhausting memory before it is authenticated;
+/// a production-size restore measures whether a streaming format is needed.
+const MAX_BACKUP_BYTES: u64 = 1 << 30;
 
 /// What a backup generation says about its contents. Kept inside the encrypted
 /// payload, so the file itself exposes no names, counts or timestamps.
@@ -55,9 +60,9 @@ pub fn create_backup(
     out: &Path,
     passphrase: &str,
 ) -> Result<BackupManifest, KernelError> {
-    if passphrase.chars().count() < 12 {
+    if passphrase.chars().count() < 15 {
         return Err(unavailable(
-            "the backup passphrase must be at least 12 characters".into(),
+            "the backup passphrase must be at least 15 characters".into(),
         ));
     }
     if out.exists() {
@@ -66,21 +71,6 @@ pub fn create_backup(
             out.display()
         )));
     }
-    // Read and validate the same bytes: a parse followed by a second read could
-    // race a concurrent append and record a sequence the payload does not carry.
-    let ledger_bytes = if ledger.exists() {
-        std::fs::read(ledger).map_err(|error| {
-            unavailable(format!(
-                "the deletion ledger {} cannot be read: {error}",
-                ledger.display()
-            ))
-        })?
-    } else {
-        Vec::new()
-    };
-    // Validate before sealing: a backup must never carry evidence the restore
-    // path cannot read.
-    let parsed = DeletionLedger::from_bytes(ledger.to_path_buf(), &ledger_bytes)?;
 
     // The snapshot is plaintext. Keep it in a private directory (0700) with a
     // 0600 file, and remove both even when the rest of the backup fails.
@@ -88,12 +78,44 @@ pub fn create_backup(
     let result = (|| {
         snapshot_database(database, &snapshot)?;
         restrict(&snapshot)?;
+        let database_len = std::fs::metadata(&snapshot)
+            .map_err(|error| {
+                unavailable(format!(
+                    "the snapshot {} cannot be inspected: {error}",
+                    snapshot.display()
+                ))
+            })?
+            .len();
+        if database_len > MAX_BACKUP_BYTES {
+            return Err(unavailable(format!(
+                "the database snapshot is {database_len} bytes, above the {MAX_BACKUP_BYTES}-byte local limit"
+            )));
+        }
         let database_bytes = std::fs::read(&snapshot).map_err(|error| {
             unavailable(format!(
                 "the database snapshot {} cannot be read: {error}",
                 snapshot.display()
             ))
         })?;
+        // Read the ledger *after* the snapshot. A deletion records its durable
+        // intent before it purges, so a ledger read at or after the snapshot
+        // always contains the intent for any purge the snapshot already shows.
+        // Reading it first could let a concurrent deletion commit between the
+        // two reads and produce a backup with no workflow and no evidence of
+        // why it is gone.
+        let ledger_bytes = if ledger.exists() {
+            std::fs::read(ledger).map_err(|error| {
+                unavailable(format!(
+                    "the deletion ledger {} cannot be read: {error}",
+                    ledger.display()
+                ))
+            })?
+        } else {
+            Vec::new()
+        };
+        // Validate the same bytes that are sealed: a backup must never carry
+        // evidence the restore path cannot read.
+        let parsed = DeletionLedger::from_bytes(ledger.to_path_buf(), &ledger_bytes)?;
         let manifest = BackupManifest {
             format: FORMAT.to_string(),
             created_at: now_rfc3339(),
@@ -130,6 +152,19 @@ pub fn restore_backup(
         return Err(unavailable(format!(
             "the restore target {} already exists; restore into a clean location",
             database.display()
+        )));
+    }
+    let sealed_len = std::fs::metadata(backup)
+        .map_err(|error| {
+            unavailable(format!(
+                "the backup {} cannot be inspected: {error}",
+                backup.display()
+            ))
+        })?
+        .len();
+    if sealed_len > MAX_BACKUP_BYTES {
+        return Err(unavailable(format!(
+            "the backup is {sealed_len} bytes, above the {MAX_BACKUP_BYTES}-byte local limit"
         )));
     }
     let sealed = std::fs::read(backup).map_err(|error| {
@@ -233,6 +268,15 @@ fn snapshot_database(database: &Path, snapshot: &Path) -> Result<(), KernelError
             database.display()
         ))
     })?;
+    // A backup taken during a write should wait for the transaction rather than
+    // fail with "database is locked".
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|error| {
+            unavailable(format!(
+                "the database {} cannot set a busy timeout: {error}",
+                database.display()
+            ))
+        })?;
     let path = snapshot
         .to_str()
         .ok_or_else(|| unavailable("the snapshot path is not UTF-8".into()))?;
@@ -402,11 +446,15 @@ fn restrict(_path: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Write a file without ever exposing a partial final path: the bytes go to a
-/// private temporary file in the same directory, are flushed, then renamed.
-/// The local profile has one owner, so the existence re-check before the rename
-/// is enough; `renameat2(RENAME_NOREPLACE)` is not portable to removable media.
+/// Write a file without ever exposing a partial or overwritten final path.
+///
+/// The bytes go to a private temporary file in the same directory, are flushed,
+/// then `hard_link` publishes them: the link fails atomically if the target
+/// already exists, unlike `rename`, which would replace it. Some removable
+/// filesystems (exFAT) have no hard links; there the code falls back to a
+/// checked `rename` and the single-owner profile is assumed.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
+    static PUBLISH_COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -416,24 +464,40 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
         .ok_or_else(|| unavailable(format!("invalid target path {}", path.display())))?
         .to_string_lossy();
     let temp = parent.join(format!(
-        ".{name}.tmp-{}-{}",
+        ".{name}.tmp-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
-            .as_nanos()
+            .as_nanos(),
+        PUBLISH_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
         write_private(&temp, bytes)?;
-        if path.exists() {
-            return Err(unavailable(format!(
-                "the target {} already exists",
+        match std::fs::hard_link(&temp, path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(unavailable(
+                format!("the target {} already exists", path.display()),
+            )),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Unsupported
+                    || error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                if path.exists() {
+                    return Err(unavailable(format!(
+                        "the target {} already exists",
+                        path.display()
+                    )));
+                }
+                std::fs::rename(&temp, path).map_err(|error| {
+                    unavailable(format!("cannot publish {}: {error}", path.display()))
+                })
+            }
+            Err(error) => Err(unavailable(format!(
+                "cannot publish {}: {error}",
                 path.display()
-            )));
+            ))),
         }
-        std::fs::rename(&temp, path)
-            .map_err(|error| unavailable(format!("cannot publish {}: {error}", path.display())))?;
-        Ok(())
     })();
     let _ = std::fs::remove_file(&temp);
     result
@@ -503,4 +567,51 @@ impl<'a> Reader<'a> {
 
 fn unavailable(message: String) -> KernelError {
     KernelError::DependencyUnavailable(message)
+}
+
+#[cfg(test)]
+mod publish {
+    use super::write_new;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_publishes_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "pad-publish-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let target = dir.join("out.bin");
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (*b"ab")
+            .into_iter()
+            .map(|byte| {
+                let target = target.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    write_new(&target, &vec![byte; 4096]).is_ok()
+                })
+            })
+            .collect();
+        let wins: Vec<bool> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("publisher"))
+            .collect();
+        assert_eq!(
+            wins.iter().filter(|won| **won).count(),
+            1,
+            "exactly one concurrent publish wins"
+        );
+        let bytes = std::fs::read(&target).expect("read target");
+        assert!(
+            bytes == vec![b'a'; 4096] || bytes == vec![b'b'; 4096],
+            "the target is one complete payload, never a mix"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

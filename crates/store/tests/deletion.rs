@@ -134,7 +134,7 @@ fn delete_purges_children_and_keeps_a_minimal_tombstone() {
     let path = std::env::temp_dir().join(format!("pad-delete-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = std::sync::Arc::new(SqliteStore::open(&path).expect("open file store"));
-    let service = ApplicationService::new(store);
+    let service = ApplicationService::unauthenticated(store);
     let workflow_id = populated(&service);
 
     let approval = approve(&service, "cmd-approve", &workflow_id, 3);
