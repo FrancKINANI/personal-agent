@@ -55,6 +55,11 @@ pub fn create_backup(
     out: &Path,
     passphrase: &str,
 ) -> Result<BackupManifest, KernelError> {
+    if passphrase.chars().count() < 12 {
+        return Err(unavailable(
+            "the backup passphrase must be at least 12 characters".into(),
+        ));
+    }
     if out.exists() {
         return Err(unavailable(format!(
             "the backup target {} already exists",

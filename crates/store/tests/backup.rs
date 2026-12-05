@@ -416,6 +416,28 @@ fn the_manifest_describes_the_encrypted_container() {
 }
 
 #[test]
+fn a_short_backup_passphrase_is_refused() {
+    let dir = temp_dir("short");
+    let (store, db, ledger) = store_at(&dir);
+    let service = ApplicationService::new(store.clone());
+    let h = Harness {
+        store: store.clone(),
+        service,
+    };
+    create_with_history(&h, "own", "owner-0001");
+    drop(h);
+    drop(store);
+
+    let backup = dir.join("instance.padbak");
+    let refused = create_backup(&db, &ledger, &backup, "short");
+    assert!(
+        matches!(refused, Err(KernelError::DependencyUnavailable(_))),
+        "got {refused:?}"
+    );
+    assert!(!backup.exists());
+}
+
+#[test]
 fn a_backup_with_a_corrupt_ledger_is_refused() {
     let dir = temp_dir("corrupt");
     let (store, db, ledger) = store_at(&dir);
