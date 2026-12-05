@@ -64,6 +64,14 @@ impl DeletionLedger {
     pub(crate) fn from_bytes(path: PathBuf, bytes: &[u8]) -> Result<Self, KernelError> {
         let text = std::str::from_utf8(bytes)
             .map_err(|error| corrupt(&path, 1, &format!("the ledger is not UTF-8: {error}")))?;
+        // A record is always terminated by `\n`. Anything after the last
+        // newline is an append that never completed (the writer failed or
+        // crashed before returning), so it was never committed; ignore it
+        // rather than refusing to open the store.
+        let text = match text.rfind('\n') {
+            Some(index) => &text[..=index],
+            None => "",
+        };
         let mut entries: Vec<LedgerEntry> = Vec::new();
         for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
@@ -163,6 +171,11 @@ impl DeletionLedger {
     }
 
     /// Append one intent and return it only after it is on stable storage.
+    ///
+    /// The append runs under an exclusive lock and reloads the file first, so
+    /// two processes opened on the same ledger cannot reuse a sequence or
+    /// overwrite each other's view. SQLite serializes its own writes; this lock
+    /// is what protects the separate ledger file.
     pub fn append_intent(
         &mut self,
         workflow_id: &str,
@@ -171,35 +184,37 @@ impl DeletionLedger {
         expected_revision: i64,
         recorded_at: &str,
     ) -> Result<LedgerEntry, KernelError> {
-        if self.lookup(command_id).is_some() {
-            return Err(unavailable(format!(
-                "the deletion ledger already records command {command_id}"
-            )));
-        }
-        let entry = LedgerEntry {
-            sequence: self.next_sequence,
-            workflow_id: workflow_id.to_string(),
-            command_id: command_id.to_string(),
-            fingerprint: fingerprint.to_string(),
-            expected_revision,
-            recorded_at: recorded_at.to_string(),
-            completion: None,
-        };
-        Self::write(
-            &self.path,
-            &json!({
-                "kind": "intent",
-                "sequence": entry.sequence,
-                "workflow_id": entry.workflow_id,
-                "command_id": entry.command_id,
-                "fingerprint": entry.fingerprint,
-                "expected_revision": entry.expected_revision,
-                "recorded_at": entry.recorded_at,
-            }),
-        )?;
-        self.entries.push(entry.clone());
-        self.next_sequence += 1;
-        Ok(entry)
+        self.with_lock(|ledger| {
+            if ledger.lookup(command_id).is_some() {
+                return Err(unavailable(format!(
+                    "the deletion ledger already records command {command_id}"
+                )));
+            }
+            let entry = LedgerEntry {
+                sequence: ledger.next_sequence,
+                workflow_id: workflow_id.to_string(),
+                command_id: command_id.to_string(),
+                fingerprint: fingerprint.to_string(),
+                expected_revision,
+                recorded_at: recorded_at.to_string(),
+                completion: None,
+            };
+            Self::write(
+                &ledger.path,
+                &json!({
+                    "kind": "intent",
+                    "sequence": entry.sequence,
+                    "workflow_id": entry.workflow_id,
+                    "command_id": entry.command_id,
+                    "fingerprint": entry.fingerprint,
+                    "expected_revision": entry.expected_revision,
+                    "recorded_at": entry.recorded_at,
+                }),
+            )?;
+            ledger.entries.push(entry.clone());
+            ledger.next_sequence += 1;
+            Ok(entry)
+        })
     }
 
     /// Append the completion of a recorded intent. Idempotent per intent.
@@ -209,32 +224,123 @@ impl DeletionLedger {
         deleted_at: &str,
         final_revision: i64,
     ) -> Result<(), KernelError> {
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.command_id == command_id)
-            .ok_or_else(|| {
+        self.with_lock(|ledger| {
+            let entry = ledger
+                .entries
+                .iter_mut()
+                .find(|entry| entry.command_id == command_id)
+                .ok_or_else(|| {
+                    unavailable(format!(
+                        "the deletion ledger has no intent for command {command_id}"
+                    ))
+                })?;
+            if entry.completion.is_some() {
+                return Ok(());
+            }
+            Self::write(
+                &ledger.path,
+                &json!({
+                    "kind": "completion",
+                    "sequence": entry.sequence,
+                    "command_id": entry.command_id,
+                    "deleted_at": deleted_at,
+                    "final_revision": final_revision,
+                }),
+            )?;
+            entry.completion = Some(Completion {
+                deleted_at: deleted_at.to_string(),
+                final_revision,
+            });
+            Ok(())
+        })
+    }
+
+    /// Run one read-modify-append cycle under an exclusive advisory lock,
+    /// reloading the file so a concurrent writer's record is never overwritten.
+    fn with_lock<T>(
+        &mut self,
+        mutate: impl FnOnce(&mut Self) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        let _lock = self.lock()?;
+        // Drop any uncommitted trailing fragment before appending, so the new
+        // record starts on a clean line.
+        Self::repair_tail(&self.path)?;
+        // The on-disk file is the authority; `self` may predate another
+        // process's append.
+        let mut fresh = Self::open(&self.path)?;
+        let result = mutate(&mut fresh);
+        self.entries = fresh.entries;
+        self.next_sequence = fresh.next_sequence;
+        result
+    }
+
+    /// Take the exclusive lock that guards read-modify-append cycles.
+    fn lock(&self) -> Result<LedgerLock, KernelError> {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".lock");
+        let path = PathBuf::from(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| {
                 unavailable(format!(
-                    "the deletion ledger has no intent for command {command_id}"
+                    "the deletion ledger lock {} cannot be opened: {error}",
+                    path.display()
                 ))
             })?;
-        if entry.completion.is_some() {
+        file.lock().map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger lock {} cannot be taken: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(LedgerLock(file))
+    }
+
+    /// Truncate an uncommitted trailing fragment left by a failed append.
+    fn repair_tail(path: &Path) -> Result<(), KernelError> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(unavailable(format!(
+                    "the deletion ledger {} cannot be read: {error}",
+                    path.display()
+                )));
+            }
+        };
+        if bytes.is_empty() || bytes.last() == Some(&b'\n') {
             return Ok(());
         }
-        Self::write(
-            &self.path,
-            &json!({
-                "kind": "completion",
-                "sequence": entry.sequence,
-                "command_id": entry.command_id,
-                "deleted_at": deleted_at,
-                "final_revision": final_revision,
-            }),
-        )?;
-        entry.completion = Some(Completion {
-            deleted_at: deleted_at.to_string(),
-            final_revision,
-        });
+        let keep = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| {
+                unavailable(format!(
+                    "the deletion ledger {} cannot be repaired: {error}",
+                    path.display()
+                ))
+            })?;
+        file.set_len(keep as u64).map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger {} cannot be truncated: {error}",
+                path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger {} cannot be flushed: {error}",
+                path.display()
+            ))
+        })?;
         Ok(())
     }
 
@@ -265,6 +371,15 @@ impl DeletionLedger {
             ))
         })?;
         Ok(())
+    }
+}
+
+/// Holds the exclusive ledger lock until dropped.
+struct LedgerLock(std::fs::File);
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 

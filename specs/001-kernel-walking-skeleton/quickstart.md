@@ -364,6 +364,10 @@ Expected: `status: restored`, `workflows: 0`, and a restored database with one
 `deletion_tombstone` and the deletion journal row: the backup predates the
 deletion, but the newer ledger is applied before serving. A wrong passphrase, a
 tampered file, an existing target, or a ledger older than the backup's
-high-water mark is refused with `dependency_unavailable`. Sessions and pending
-approvals found in the backup are revoked or expired; open a new session on the
-restored database to read it.
+high-water mark is refused with `dependency_unavailable`. Restoring with only
+the ledger embedded in the backup is refused unless you pass
+`--accept-embedded-ledger`, because that ledger predates any deletion made after
+the backup and could resurrect a deleted workflow. The command file is read only
+after the backend and session token are checked, and a command larger than
+1 MiB is refused. Sessions and pending approvals found in the backup are revoked
+or expired; open a new session on the restored database to read it.

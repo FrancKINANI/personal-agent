@@ -66,9 +66,8 @@ pub fn create_backup(
             out.display()
         )));
     }
-    // Validate the ledger before copying it: a backup must never carry evidence
-    // the restore path cannot read.
-    let parsed = DeletionLedger::open(ledger)?;
+    // Read and validate the same bytes: a parse followed by a second read could
+    // race a concurrent append and record a sequence the payload does not carry.
     let ledger_bytes = if ledger.exists() {
         std::fs::read(ledger).map_err(|error| {
             unavailable(format!(
@@ -79,10 +78,16 @@ pub fn create_backup(
     } else {
         Vec::new()
     };
+    // Validate before sealing: a backup must never carry evidence the restore
+    // path cannot read.
+    let parsed = DeletionLedger::from_bytes(ledger.to_path_buf(), &ledger_bytes)?;
 
-    let snapshot = temp_path("snapshot");
+    // The snapshot is plaintext. Keep it in a private directory (0700) with a
+    // 0600 file, and remove both even when the rest of the backup fails.
+    let (snapshot_dir, snapshot) = private_snapshot()?;
     let result = (|| {
         snapshot_database(database, &snapshot)?;
+        restrict(&snapshot)?;
         let database_bytes = std::fs::read(&snapshot).map_err(|error| {
             unavailable(format!(
                 "the database snapshot {} cannot be read: {error}",
@@ -102,6 +107,7 @@ pub fn create_backup(
         Ok(manifest)
     })();
     let _ = std::fs::remove_file(&snapshot);
+    let _ = std::fs::remove_dir(&snapshot_dir);
     result
 }
 
@@ -109,14 +115,16 @@ pub fn create_backup(
 ///
 /// `newest_ledger` is the live ledger when the backup is older than the last
 /// deletion; it must be at least as new as the backup's high-water mark and
-/// contain every intent the backup records. Without it, the ledger embedded in
-/// the backup is used.
+/// contain every intent the backup records. The ledger embedded in the backup
+/// is used only when `accept_embedded` is set, because it predates any deletion
+/// after the backup.
 pub fn restore_backup(
     backup: &Path,
     database: &Path,
     ledger: &Path,
     passphrase: &str,
     newest_ledger: Option<&Path>,
+    accept_embedded: bool,
 ) -> Result<RestoreOutcome, KernelError> {
     if database.exists() || ledger.exists() {
         return Err(unavailable(format!(
@@ -182,6 +190,13 @@ pub fn restore_backup(
                     path.display()
                 ))
             })?
+        }
+        None if !accept_embedded => {
+            return Err(unavailable(
+                "restoring with the embedded ledger can resurrect a workflow deleted after the backup; \
+                 pass the newest ledger or explicitly accept the embedded one"
+                    .into(),
+            ));
         }
         None => embedded_bytes,
     };
@@ -353,7 +368,78 @@ fn temp_path(tag: &str) -> PathBuf {
     ))
 }
 
+fn private_snapshot() -> Result<(PathBuf, PathBuf), KernelError> {
+    let dir = temp_path("snapshot");
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).map_err(|error| {
+        unavailable(format!(
+            "cannot create the private snapshot directory {}: {error}",
+            dir.display()
+        ))
+    })?;
+    let file = dir.join("snapshot.db");
+    Ok((dir, file))
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path) -> Result<(), KernelError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
+        unavailable(format!(
+            "cannot restrict the snapshot {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn restrict(_path: &Path) -> Result<(), KernelError> {
+    Ok(())
+}
+
+/// Write a file without ever exposing a partial final path: the bytes go to a
+/// private temporary file in the same directory, are flushed, then renamed.
+/// The local profile has one owner, so the existence re-check before the rename
+/// is enough; `renameat2(RENAME_NOREPLACE)` is not portable to removable media.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| unavailable(format!("invalid target path {}", path.display())))?
+        .to_string_lossy();
+    let temp = parent.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let result = (|| {
+        write_private(&temp, bytes)?;
+        if path.exists() {
+            return Err(unavailable(format!(
+                "the target {} already exists",
+                path.display()
+            )));
+        }
+        std::fs::rename(&temp, path)
+            .map_err(|error| unavailable(format!("cannot publish {}: {error}", path.display())))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

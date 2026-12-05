@@ -10,10 +10,27 @@ env:
   # is skipped and the workspace is still built and tested against the vendored
   # copy in contracts/.
   ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+  # A throwaway loopback database so the PostgreSQL adapter is actually
+  # exercised in CI instead of staying permanently ignored.
+  PAD_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/pad_test
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: pad_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
       - name: Check out the documentation repository
@@ -34,3 +51,5 @@ jobs:
         run: cargo build --workspace --locked
       - name: Run the workspace tests
         run: cargo test --workspace --locked
+      - name: Run the PostgreSQL adapter test
+        run: cargo test -p pad-store --locked adapter_runs_the_workflow_and_task_lifecycle -- --ignored

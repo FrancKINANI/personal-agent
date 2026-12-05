@@ -241,6 +241,14 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T087 Expose `backup.create` and `backup.restore` in the CLI with passphrases on stdin, `--out`, `--backup` and `--newest-ledger`.
 - [x] T088 Cover the round trip, no plaintext, embedded and newer ledgers, an older ledger refusal, wrong passphrase, tampering, existing target, corrupt ledger and authority invalidation; prove the guards by mutation and rehearse a clean-location restore with timing evidence.
 
+## Phase 23: Post-audit hardening of deletion and backup
+
+- [x] T089 Serialize ledger appends across processes: an exclusive `<ledger>.lock` advisory lock, a reload under the lock, and a concurrent-writer test that proves distinct sequences.
+- [x] T090 Keep the plaintext `VACUUM INTO` snapshot in a private `0700` directory as a `0600` file, remove it on every path, and write the sealed container and restored files through a private temporary file renamed into place.
+- [x] T091 Refuse a restore that would use the backup's embedded ledger unless the operator passes `--accept-embedded-ledger`, so a backup older than a deletion cannot silently resurrect it.
+- [x] T092 Check the backend and session token before reading the command file, cap the command read at 1 MiB, and run the PostgreSQL adapter test in CI against a disposable loopback database.
+- [x] T093 Ignore and repair an uncommitted trailing ledger fragment so a failed append cannot stop the store from opening.
+
 ---
 
 ## Historical verification record
@@ -396,20 +404,22 @@ Current verification after T083-T088:
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 132 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo test --workspace` | 136 tests passed, 0 failed; the PostgreSQL integration test runs in CI against a disposable loopback database |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
 | contract check | no drift; backups add no wire contract |
 
-The encrypted backup is proven by nine integration tests in
+The encrypted backup is proven by eleven integration tests in
 `crates/store/tests/backup.rs`: a round trip restores the workflow into a clean
 directory; the file contains no project title; a crash-window intent is
 completed from the embedded ledger; a newer external ledger purges a workflow
 deleted after the backup while an older ledger is refused; a wrong passphrase
 and a tampered byte are refused; an existing target is refused; the manifest and
 magic header have the expected shape; a corrupt ledger blocks creation; a short passphrase
-is refused; and a restore revokes snapshot sessions and expires pending approvals. Disabling the
-external-ledger path, emptying the embedded ledger, or skipping authority
-invalidation each turns at least one test red.
+is refused; an unacknowledged embedded ledger is refused; a failed write leaves no
+target; and a restore revokes snapshot sessions and expires pending approvals.
+Disabling the external-ledger path, emptying the embedded ledger, skipping
+authority invalidation, removing the ledger lock, or dropping the passphrase
+floor each turns at least one test red.
 
 Clean-location rehearsal: a 115,033-byte backup was created in 0.579 s, the
 workflow was deleted, and the restore with the newer ledger completed in

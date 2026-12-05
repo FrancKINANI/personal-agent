@@ -442,3 +442,75 @@ fn sequences_never_repeat_across_deletions() {
     assert_eq!(intents[0]["sequence"], 1);
     assert_eq!(intents[1]["sequence"], 2);
 }
+
+#[test]
+fn concurrent_writers_never_reuse_a_sequence() {
+    use pad_store::DeletionLedger;
+    use std::sync::{Arc, Barrier};
+
+    let dir = temp_dir("concurrent");
+    let ledger_path = dir.join("ledger.jsonl");
+    let writers = 8;
+    let barrier = Arc::new(Barrier::new(writers));
+
+    // Each writer opens its own handle, as a second process would. The lock in
+    // `append_intent` must serialize them and reload the file first.
+    let handles: Vec<_> = (0..writers)
+        .map(|index| {
+            let path = ledger_path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut ledger = DeletionLedger::open(&path).expect("open ledger");
+                barrier.wait();
+                ledger
+                    .append_intent(
+                        &format!("wf-{index}"),
+                        &format!("cmd-{index}"),
+                        &format!("fp-{index}"),
+                        3,
+                        "2026-12-05T00:00:00Z",
+                    )
+                    .expect("append");
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("writer");
+    }
+
+    let reopened = DeletionLedger::open(&ledger_path).expect("reopen ledger");
+    assert_eq!(reopened.entries().len(), writers);
+    let mut sequences: Vec<u64> = reopened.entries().iter().map(|e| e.sequence).collect();
+    sequences.sort_unstable();
+    assert_eq!(sequences, (1..=writers as u64).collect::<Vec<_>>());
+    assert_eq!(reopened.high_water(), writers as u64);
+}
+
+#[test]
+fn an_uncommitted_trailing_fragment_is_ignored_and_repaired() {
+    use pad_store::DeletionLedger;
+
+    let dir = temp_dir("torn");
+    let path = dir.join("ledger.jsonl");
+    // One complete record, then a write that failed midway and never returned.
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"kind\":\"intent\",\"sequence\":1,\"workflow_id\":\"wf\",\"command_id\":\"cmd\",",
+            "\"fingerprint\":\"fp\",\"expected_revision\":3,\"recorded_at\":\"2026-12-05T00:00:00Z\"}\n",
+            "{\"kind\":\"intent\",\"sequ"
+        ),
+    )
+    .expect("write torn ledger");
+
+    let mut ledger = DeletionLedger::open(&path).expect("open ignores the fragment");
+    assert_eq!(ledger.entries().len(), 1);
+
+    ledger
+        .append_intent("wf2", "cmd2", "fp2", 3, "2026-12-05T00:00:00Z")
+        .expect("append after repair");
+
+    let reopened = DeletionLedger::open(&path).expect("reopen");
+    assert_eq!(reopened.entries().len(), 2);
+    assert_eq!(reopened.high_water(), 2);
+}

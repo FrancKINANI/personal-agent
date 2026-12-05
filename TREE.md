@@ -22,8 +22,8 @@ personal-agent/
 │   │   ├── src/{archive,export,lib,service,validation}.rs
 │   │   └── tests/schema_conformance.rs
 │   ├── store/                     (SQLite and PostgreSQL persistence adapters)
-│   │   ├── src/{identity,lib,sqlite,postgres}.rs
-│   │   └── tests/{approvals,archive,archive_inspect,archive_limits,attribution,common,conflicts,create,decisions,deletion,export,identity,idempotency,list,migrations,tasks,transitions,update}
+│   │   ├── src/{backup,identity,ledger,lib,sqlite,postgres}.rs
+│   │   └── tests/{approvals,archive,archive_import,archive_inspect,archive_limits,attribution,backup,common,conflicts,create,decisions,deletion,deletion_ledger,export,identity,idempotency,list,migrations,tasks,transitions,update}
 │   └── app/                       (CLI adapter: pad-app)
 ├── contracts/                     (vendored copy of the canonical contracts)
 │   ├── core-contracts.schema.json

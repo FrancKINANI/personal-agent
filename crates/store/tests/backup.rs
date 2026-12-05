@@ -111,6 +111,7 @@ fn a_backup_round_trips_to_a_clean_location() {
         &restored_ledger,
         "backup passphrase",
         None,
+        true,
     )
     .expect("restore backup");
     assert_eq!(outcome.manifest.ledger_sequence, 0);
@@ -164,6 +165,7 @@ fn a_backup_applies_its_own_ledger_when_the_snapshot_predates_a_deletion() {
         &restored_ledger,
         "backup passphrase",
         None,
+        true,
     )
     .expect("restore backup");
     assert_eq!(outcome.manifest.ledger_sequence, 1);
@@ -224,6 +226,7 @@ fn a_newer_external_ledger_is_applied_and_an_older_one_is_refused() {
         &restored_ledger,
         "backup passphrase",
         Some(&ledger),
+        true,
     )
     .expect("restore with the newest ledger");
     assert_eq!(outcome.manifest.ledger_sequence, 1);
@@ -250,10 +253,53 @@ fn a_newer_external_ledger_is_applied_and_an_older_one_is_refused() {
         &refused_dir.join("ledger.jsonl"),
         "backup passphrase",
         Some(&older),
+        true,
     );
     assert!(
         matches!(refused, Err(KernelError::DependencyUnavailable(_))),
         "got {refused:?}"
+    );
+}
+
+#[test]
+fn restoring_without_acknowledging_the_embedded_ledger_is_refused() {
+    let dir = temp_dir("embedded");
+    let (store, db, ledger) = store_at(&dir);
+    let service = ApplicationService::new(store.clone());
+    let h = Harness {
+        store: store.clone(),
+        service,
+    };
+    create_with_history(&h, "own", "owner-0001");
+    drop(h);
+    drop(store);
+
+    let backup = dir.join("instance.padbak");
+    create_backup(&db, &ledger, &backup, "backup passphrase").expect("create backup");
+    let target = dir.join("target");
+    std::fs::create_dir_all(&target).expect("target");
+    let target_db = target.join("pad.db");
+    let target_ledger = target.join("ledger.jsonl");
+
+    let refused = restore_backup(
+        &backup,
+        &target_db,
+        &target_ledger,
+        "backup passphrase",
+        None,
+        false,
+    );
+    assert!(
+        matches!(refused, Err(KernelError::DependencyUnavailable(_))),
+        "got {refused:?}"
+    );
+    assert!(
+        !target_db.exists(),
+        "no database is written without a choice"
+    );
+    assert!(
+        !target_ledger.exists(),
+        "no ledger is written without a choice"
     );
 }
 
@@ -281,6 +327,7 @@ fn a_wrong_passphrase_or_a_tampered_backup_is_refused() {
         &target.join("ledger.jsonl"),
         "wrong passphrase",
         None,
+        true,
     );
     assert!(
         matches!(wrong, Err(KernelError::DependencyUnavailable(_))),
@@ -300,6 +347,7 @@ fn a_wrong_passphrase_or_a_tampered_backup_is_refused() {
         &target.join("ledger.jsonl"),
         "backup passphrase",
         None,
+        true,
     );
     assert!(
         matches!(refused, Err(KernelError::DependencyUnavailable(_))),
@@ -339,6 +387,7 @@ fn a_restore_invalidates_sessions_and_pending_approvals() {
         &restored_ledger,
         "backup passphrase",
         None,
+        true,
     )
     .expect("restore backup");
 
@@ -381,7 +430,7 @@ fn a_restore_refuses_to_overwrite_an_existing_target() {
     let backup = dir.join("instance.padbak");
     create_backup(&db, &ledger, &backup, "backup passphrase").expect("create backup");
 
-    let outcome = restore_backup(&backup, &db, &ledger, "backup passphrase", None);
+    let outcome = restore_backup(&backup, &db, &ledger, "backup passphrase", None, true);
     assert!(
         matches!(outcome, Err(KernelError::DependencyUnavailable(_))),
         "got {outcome:?}"
@@ -435,6 +484,30 @@ fn a_short_backup_passphrase_is_refused() {
         "got {refused:?}"
     );
     assert!(!backup.exists());
+}
+
+#[test]
+fn a_failed_backup_leaves_no_target() {
+    let dir = temp_dir("failed-create");
+    let (store, db, ledger) = store_at(&dir);
+    let service = ApplicationService::new(store.clone());
+    let h = Harness {
+        store: store.clone(),
+        service,
+    };
+    create_with_history(&h, "own", "owner-0001");
+    drop(h);
+    drop(store);
+
+    // A target whose directory does not exist fails, and the atomic write must
+    // not leave a partial file behind.
+    let target = dir.join("missing").join("instance.padbak");
+    let refused = create_backup(&db, &ledger, &target, "backup passphrase");
+    assert!(
+        matches!(refused, Err(KernelError::DependencyUnavailable(_))),
+        "got {refused:?}"
+    );
+    assert!(!target.exists());
 }
 
 #[test]

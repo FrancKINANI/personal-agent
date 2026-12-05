@@ -41,7 +41,8 @@ fn usage() -> ExitCode {
 \
          backup.restore --backup <file> --db <path> restores into a clean location;
 \
-         --newest-ledger <path> supplies a ledger newer than the backup."
+         --newest-ledger <path> supplies a ledger newer than the backup.\n\
+         --accept-embedded-ledger acknowledges that the backup's own ledger is current."
     );
     ExitCode::from(2)
 }
@@ -56,6 +57,7 @@ struct Args {
     backup: Option<String>,
     ledger: Option<String>,
     newest_ledger: Option<String>,
+    accept_embedded_ledger: bool,
     session: Option<String>,
 }
 
@@ -69,6 +71,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut backup = None;
     let mut ledger = None;
     let mut newest_ledger = None;
+    let mut accept_embedded_ledger = false;
     let mut session = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -81,6 +84,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--backup" => backup = it.next(),
             "--ledger" => ledger = it.next(),
             "--newest-ledger" => newest_ledger = it.next(),
+            "--accept-embedded-ledger" => accept_embedded_ledger = true,
             "--session" => session = it.next(),
             "-h" | "--help" => return Err(usage()),
             other if !other.starts_with('-') && operation.is_none() => {
@@ -103,6 +107,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 backup,
                 ledger,
                 newest_ledger,
+                accept_embedded_ledger,
                 session,
             }),
             _ => Err(usage()),
@@ -125,6 +130,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 backup,
                 ledger,
                 newest_ledger,
+                accept_embedded_ledger,
                 session,
             }),
             _ => Err(usage()),
@@ -160,6 +166,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             backup,
             ledger,
             newest_ledger,
+            accept_embedded_ledger,
             session,
         });
     }
@@ -179,6 +186,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                     backup,
                     ledger,
                     newest_ledger,
+                    accept_embedded_ledger,
                     session,
                 })
             }
@@ -201,6 +209,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 backup,
                 ledger,
                 newest_ledger,
+                accept_embedded_ledger,
                 session,
             })
         }
@@ -214,23 +223,48 @@ fn parse_args() -> Result<Args, ExitCode> {
             backup,
             ledger,
             newest_ledger,
+            accept_embedded_ledger,
             session,
         }),
         _ => Err(usage()),
     }
 }
 
+/// Command envelopes are small; cap the read so a hostile file or pipe cannot
+/// exhaust memory before the kernel validates it.
+const MAX_COMMAND_BYTES: u64 = 1 << 20;
+
 fn read_command(source: Option<&str>) -> Result<Value, String> {
     let mut buf = String::new();
     match source {
         Some("-") | None => {
-            std::io::stdin()
+            let stdin = std::io::stdin();
+            stdin
+                .lock()
+                .take(MAX_COMMAND_BYTES + 1)
                 .read_to_string(&mut buf)
                 .map_err(|e| format!("cannot read stdin: {e}"))?;
         }
         Some(path) => {
-            buf = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let declared = std::fs::metadata(path)
+                .map_err(|e| format!("cannot read {path}: {e}"))?
+                .len();
+            if declared > MAX_COMMAND_BYTES {
+                return Err(format!(
+                    "command exceeds the {MAX_COMMAND_BYTES}-byte limit"
+                ));
+            }
+            std::fs::File::open(path)
+                .map_err(|e| format!("cannot read {path}: {e}"))?
+                .take(MAX_COMMAND_BYTES + 1)
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("cannot read {path}: {e}"))?;
         }
+    }
+    if buf.len() as u64 > MAX_COMMAND_BYTES {
+        return Err(format!(
+            "command exceeds the {MAX_COMMAND_BYTES}-byte limit"
+        ));
     }
     serde_json::from_str(&buf).map_err(|e| format!("command is not valid JSON: {e}"))
 }
@@ -532,6 +566,7 @@ fn backup_restore(
     db: &str,
     ledger: Option<&str>,
     newest_ledger: Option<&str>,
+    accept_embedded: bool,
 ) -> ExitCode {
     let passphrase = match read_secret("backup passphrase") {
         Ok(value) => value,
@@ -557,6 +592,7 @@ fn backup_restore(
         &ledger,
         &passphrase,
         newest,
+        accept_embedded,
     ) {
         Ok(outcome) => {
             println!(
@@ -600,6 +636,7 @@ fn main() -> ExitCode {
             args.db.as_deref().expect("validated by the parser"),
             args.ledger.as_deref(),
             args.newest_ledger.as_deref(),
+            args.accept_embedded_ledger,
         );
     }
     if args.operation == "archive.inspect" {
@@ -616,6 +653,43 @@ fn main() -> ExitCode {
             args.db.as_deref().expect("validated by the parser"),
             args.session.as_deref(),
         );
+    }
+
+    // Identity and backend are established before the command file is read:
+    // the operation comes from the command line, so an unauthenticated caller
+    // must not be able to make the CLI parse attacker-controlled JSON.
+    // A remote PostgreSQL target has no session table, so it cannot
+    // authenticate a caller and must not run commands unauthenticated.
+    if args.backend != "sqlite" {
+        let out = error_envelope(
+            None,
+            Some(&args.operation),
+            "forbidden",
+            "the PostgreSQL backend has no session store; identity is local SQLite only",
+            false,
+        );
+        println!("{out}");
+        return ExitCode::from(1);
+    }
+    // The token travels beside the command, never inside it: a command that
+    // could carry its own proof would be able to forge it. `--session` is
+    // visible in the process list, so the environment variable is preferred
+    // for anything scripted.
+    let token = args
+        .session
+        .clone()
+        .or_else(|| std::env::var("PAD_SESSION").ok())
+        .unwrap_or_default();
+    if token.is_empty() {
+        let out = error_envelope(
+            None,
+            Some(&args.operation),
+            "unauthenticated",
+            "no session token; run `session.open` and pass --session or set PAD_SESSION",
+            false,
+        );
+        println!("{out}");
+        return ExitCode::from(1);
     }
 
     let raw = match read_command(args.command.as_deref()) {
@@ -664,41 +738,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // Identity is local: the session store lives in SQLite next to the data.
-    // A remote PostgreSQL target has no session table, so it cannot authenticate
-    // a caller and must not be allowed to run commands unauthenticated.
-    if args.backend != "sqlite" {
-        let out = error_envelope(
-            Some(&command.command_id),
-            Some(&command.operation),
-            "forbidden",
-            "the PostgreSQL backend has no session store; identity is local SQLite only",
-            false,
-        );
-        println!("{out}");
-        return ExitCode::from(1);
-    }
-    // The token travels beside the command, never inside it: a command that
-    // could carry its own proof would be able to forge it. `--session` is
-    // visible in the process list, so the environment variable is preferred
-    // for anything scripted.
-    let token = args
-        .session
-        .clone()
-        .or_else(|| std::env::var("PAD_SESSION").ok())
-        .unwrap_or_default();
-    if token.is_empty() {
-        let out = error_envelope(
-            Some(&command.command_id),
-            Some(&command.operation),
-            "unauthenticated",
-            "no session token; run `session.open` and pass --session or set PAD_SESSION",
-            false,
-        );
-        println!("{out}");
-        return ExitCode::from(1);
-    }
-
+    // The backend and the token were checked before the command was read.
     let db = args.db.as_deref().unwrap_or_default();
     let opened = match args.ledger.as_deref() {
         Some(ledger) => SqliteStore::open_with_ledger(db, Some(std::path::Path::new(ledger))),
