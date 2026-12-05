@@ -257,6 +257,7 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T097 Cap the snapshot and the backup file at 1 GiB and refuse an oversize backup before reading it, because the local profile seals the whole payload in memory.
 - [x] T098 Raise the owner and backup passphrase floors to 15 characters (NIST SP 800-63B-4 single-factor floor) and document the residual offline-attack and custody assumptions.
 - [x] T099 Document the local tamper model: the ledger is logically append-only but not cryptographically tamper-evident against a local write adversary.
+- [x] T100 Pin the deployed entry point with integration tests that run the real binary: a command without a session is refused before its file is read, and a foreign backend is refused because it has no session store.
 
 ---
 
@@ -413,7 +414,7 @@ Current verification after T083-T088:
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 139 tests passed, 0 failed; the PostgreSQL integration test runs in CI against a disposable loopback database |
+| `cargo test --workspace` | 141 tests passed, 0 failed; the PostgreSQL integration test runs in CI against a disposable loopback database |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
 | contract check | no drift; backups add no wire contract |
 
