@@ -5,10 +5,9 @@ on:
   pull_request:
 
 env:
-  # Read-only token for the private documentation repository. When it is absent
-  # (forks, pull requests from forks, or no secret configured) the drift check
-  # is skipped and the workspace is still built and tested against the vendored
-  # copy in contracts/.
+  # Read-only token for the private documentation repository. A fork pull
+  # request cannot read this secret, so it skips the drift check; every push to
+  # main requires it, because a green main must never mean "drift unchecked".
   ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
   # A throwaway loopback database so the PostgreSQL adapter is actually
   # exercised in CI instead of staying permanently ignored.
@@ -33,6 +32,12 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
+      - name: Require the documentation token on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.ARCH_REPO_TOKEN == ''
+        run: |
+          echo "::error::ARCH_REPO_TOKEN is missing: contract drift would be skipped on main."
+          echo "Add a fine-grained token with Contents: read-only on FrancKINANI/personal-agent-architecture."
+          exit 1
       - name: Check out the documentation repository
         if: env.ARCH_REPO_TOKEN != ''
         uses: actions/checkout@v4
