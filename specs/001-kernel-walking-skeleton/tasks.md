@@ -396,18 +396,18 @@ Current verification after T083-T088:
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 131 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
+| `cargo test --workspace` | 132 tests passed, 0 failed; PostgreSQL integration test ignored unless `PAD_TEST_POSTGRES_URL` is provided |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
 | contract check | no drift; backups add no wire contract |
 
-The encrypted backup is proven by eight integration tests in
+The encrypted backup is proven by nine integration tests in
 `crates/store/tests/backup.rs`: a round trip restores the workflow into a clean
 directory; the file contains no project title; a crash-window intent is
 completed from the embedded ledger; a newer external ledger purges a workflow
 deleted after the backup while an older ledger is refused; a wrong passphrase
 and a tampered byte are refused; an existing target is refused; the manifest and
-magic header have the expected shape; a corrupt ledger blocks creation; and a
-restore revokes snapshot sessions and expires pending approvals. Disabling the
+magic header have the expected shape; a corrupt ledger blocks creation; a short passphrase
+is refused; and a restore revokes snapshot sessions and expires pending approvals. Disabling the
 external-ledger path, emptying the embedded ledger, or skipping authority
 invalidation each turns at least one test red.
 
