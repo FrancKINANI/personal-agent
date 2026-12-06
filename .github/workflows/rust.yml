@@ -31,7 +31,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Require the documentation token on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.ARCH_REPO_TOKEN == ''
         run: |
@@ -40,7 +40,7 @@ jobs:
           exit 1
       - name: Check out the documentation repository
         if: env.ARCH_REPO_TOKEN != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: FrancKINANI/personal-agent-architecture
           path: .docs
