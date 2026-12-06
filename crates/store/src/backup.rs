@@ -242,7 +242,7 @@ pub fn restore_backup(
         return Err(error);
     }
 
-    let restored = SqliteStore::open_with_ledger(database, Some(ledger)).and_then(|store| {
+    let restored = SqliteStore::open_for_restore(database, Some(ledger)).and_then(|store| {
         // A session or approval that exists in the snapshot was not issued for
         // this restored instance.
         store.invalidate_restored_authority()?;

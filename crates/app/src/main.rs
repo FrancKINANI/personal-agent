@@ -35,12 +35,11 @@ fn usage() -> ExitCode {
          archive.inspect verifies one archive file and needs neither --db nor --command.\n\
          archive.import restores one archive file: --archive <path> with a command\n\
          whose input names mode preview|apply and the file's sha256.\n\
-         --ledger <path> moves the deletion ledger; the default is <db>.deletion-ledger.
-\
-         backup.create --db <path> --out <file> encrypts a snapshot and its ledger.
-\
-         backup.restore --backup <file> --db <path> restores into a clean location;
-\
+         --ledger <path> moves the deletion ledger; the default is <db>.deletion-ledger.\n\
+         --ledger-mirror <path> copies every deletion intent to the protected target;\n\
+         project.delete fails closed without it. PAD_LEDGER_MIRROR is the fallback.\n\
+         backup.create --db <path> --out <file> encrypts a snapshot and its ledger.\n\
+         backup.restore --backup <file> --db <path> restores into a clean location;\n\
          --newest-ledger <path> supplies a ledger newer than the backup.\n\
          --accept-embedded-ledger acknowledges that the backup's own ledger is current."
     );
@@ -56,6 +55,7 @@ struct Args {
     archive: Option<String>,
     backup: Option<String>,
     ledger: Option<String>,
+    ledger_mirror: Option<String>,
     newest_ledger: Option<String>,
     accept_embedded_ledger: bool,
     session: Option<String>,
@@ -70,6 +70,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut archive = None;
     let mut backup = None;
     let mut ledger = None;
+    let mut ledger_mirror = None;
     let mut newest_ledger = None;
     let mut accept_embedded_ledger = false;
     let mut session = None;
@@ -83,6 +84,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--archive" => archive = it.next(),
             "--backup" => backup = it.next(),
             "--ledger" => ledger = it.next(),
+            "--ledger-mirror" => ledger_mirror = it.next(),
             "--newest-ledger" => newest_ledger = it.next(),
             "--accept-embedded-ledger" => accept_embedded_ledger = true,
             "--session" => session = it.next(),
@@ -93,6 +95,11 @@ fn parse_args() -> Result<Args, ExitCode> {
             _ => return Err(usage()),
         }
     }
+    // The CLI flag wins; the environment variable keeps scripts from repeating
+    // the protected path on every command.
+    let ledger_mirror = ledger_mirror
+        .or_else(|| std::env::var("PAD_LEDGER_MIRROR").ok())
+        .filter(|value| !value.trim().is_empty());
     // Verification reads one file and touches no store, so it is the only mode
     // that needs neither a database nor a command.
     if operation.as_deref() == Some("archive.inspect") {
@@ -106,6 +113,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 archive,
                 backup,
                 ledger,
+                ledger_mirror,
                 newest_ledger,
                 accept_embedded_ledger,
                 session,
@@ -129,6 +137,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 archive,
                 backup,
                 ledger,
+                ledger_mirror,
                 newest_ledger,
                 accept_embedded_ledger,
                 session,
@@ -165,6 +174,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             archive,
             backup,
             ledger,
+            ledger_mirror,
             newest_ledger,
             accept_embedded_ledger,
             session,
@@ -185,6 +195,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                     archive,
                     backup,
                     ledger,
+                    ledger_mirror,
                     newest_ledger,
                     accept_embedded_ledger,
                     session,
@@ -208,6 +219,7 @@ fn parse_args() -> Result<Args, ExitCode> {
                 archive,
                 backup,
                 ledger,
+                ledger_mirror,
                 newest_ledger,
                 accept_embedded_ledger,
                 session,
@@ -222,6 +234,7 @@ fn parse_args() -> Result<Args, ExitCode> {
             archive,
             backup,
             ledger,
+            ledger_mirror,
             newest_ledger,
             accept_embedded_ledger,
             session,
@@ -740,9 +753,19 @@ fn main() -> ExitCode {
 
     // The backend and the token were checked before the command was read.
     let db = args.db.as_deref().unwrap_or_default();
-    let opened = match args.ledger.as_deref() {
-        Some(ledger) => SqliteStore::open_with_ledger(db, Some(std::path::Path::new(ledger))),
-        None => SqliteStore::open(db),
+    let default_ledger;
+    let ledger = match args.ledger.as_deref() {
+        Some(path) => Some(std::path::Path::new(path)),
+        None if args.ledger_mirror.is_some() => {
+            default_ledger = pad_store::default_ledger_path(std::path::Path::new(db));
+            Some(default_ledger.as_path())
+        }
+        None => None,
+    };
+    let mirror = args.ledger_mirror.as_deref().map(std::path::Path::new);
+    let opened = match (ledger, mirror) {
+        (None, None) => SqliteStore::open(db),
+        (ledger, mirror) => SqliteStore::open_with_ledger_and_mirror(db, ledger, mirror),
     };
     let store = match opened {
         Ok(store) => Arc::new(store),

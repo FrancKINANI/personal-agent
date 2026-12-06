@@ -134,8 +134,15 @@ fn issue_describes_the_scope_and_replays_without_a_second_event() {
 #[test]
 fn delete_consumes_the_approval_once_and_keeps_it_as_evidence() {
     let path = temp_database("approval-consume");
-    let _ = std::fs::remove_file(&path);
-    let store = std::sync::Arc::new(SqliteStore::open(&path).expect("open file store"));
+    let ledger = pad_store::default_ledger_path(&path);
+    let mirror = path.with_extension("mirror.jsonl");
+    for file in [&path, &ledger, &mirror] {
+        let _ = std::fs::remove_file(file);
+    }
+    let store = std::sync::Arc::new(
+        SqliteStore::open_with_ledger_and_mirror(&path, Some(&ledger), Some(&mirror))
+            .expect("open file store"),
+    );
     let service = ApplicationService::unauthenticated(store);
     let workflow_id = service
         .execute(&create_command("cmd-1", "Alpha"))
@@ -277,8 +284,15 @@ fn a_workflow_change_makes_the_approval_stale() {
 #[test]
 fn an_expired_approval_is_refused() {
     let path = temp_database("approval-expired");
-    let _ = std::fs::remove_file(&path);
-    let store = std::sync::Arc::new(SqliteStore::open(&path).expect("open file store"));
+    let ledger = pad_store::default_ledger_path(&path);
+    let mirror = path.with_extension("mirror.jsonl");
+    for file in [&path, &ledger, &mirror] {
+        let _ = std::fs::remove_file(file);
+    }
+    let store = std::sync::Arc::new(
+        SqliteStore::open_with_ledger_and_mirror(&path, Some(&ledger), Some(&mirror))
+            .expect("open file store"),
+    );
     let service = ApplicationService::unauthenticated(store);
     let workflow_id = service
         .execute(&create_command("cmd-1", "Alpha"))

@@ -8,6 +8,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pad_domain::KernelError;
 use serde_json::{Value, json};
@@ -32,8 +33,14 @@ pub struct Completion {
 }
 
 /// An append-only, durable ledger of deletion intents and completions.
+///
+/// When a `mirror` path is configured, every successful append is copied to it
+/// with an atomic replace before the caller may purge. The mirror is the copy
+/// that survives the disk holding the database; the local file remains the
+/// authority the store replays on open.
 pub struct DeletionLedger {
     path: PathBuf,
+    mirror: Option<PathBuf>,
     entries: Vec<LedgerEntry>,
     next_sequence: u64,
 }
@@ -45,6 +52,17 @@ impl DeletionLedger {
     /// not understand, is a hard failure: serving from a store whose deletion
     /// evidence is uncertain would risk resurrecting deleted data.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, KernelError> {
+        Self::open_with_mirror(path, None)
+    }
+
+    /// Read an existing ledger and keep `mirror` synchronized with it.
+    ///
+    /// The mirror is written on every append and is never read as the store's
+    /// authority; it exists so a deletion intent outlives the database disk.
+    pub fn open_with_mirror(
+        path: impl Into<PathBuf>,
+        mirror: Option<PathBuf>,
+    ) -> Result<Self, KernelError> {
         let path = path.into();
         let bytes = if path.exists() {
             std::fs::read(&path).map_err(|error| {
@@ -56,7 +74,9 @@ impl DeletionLedger {
         } else {
             Vec::new()
         };
-        Self::from_bytes(path, &bytes)
+        let mut ledger = Self::from_bytes(path, &bytes)?;
+        ledger.mirror = mirror;
+        Ok(ledger)
     }
 
     /// Parse ledger bytes that came from somewhere other than `path`, such as
@@ -146,6 +166,7 @@ impl DeletionLedger {
             + 1;
         Ok(Self {
             path,
+            mirror: None,
             entries,
             next_sequence,
         })
@@ -168,6 +189,11 @@ impl DeletionLedger {
         self.entries
             .iter()
             .find(|entry| entry.command_id == command_id)
+    }
+
+    /// The configured off-host mirror, if any.
+    pub fn mirror_path(&self) -> Option<&Path> {
+        self.mirror.as_deref()
     }
 
     /// Append one intent and return it only after it is on stable storage.
@@ -213,6 +239,10 @@ impl DeletionLedger {
             )?;
             ledger.entries.push(entry.clone());
             ledger.next_sequence += 1;
+            // The intent is not usable for a purge until the protected copy
+            // holds it too. A failure here leaves the local record in place and
+            // returns the error: the caller rolls back and retries.
+            ledger.synchronize_mirror()?;
             Ok(entry)
         })
     }
@@ -251,8 +281,96 @@ impl DeletionLedger {
                 deleted_at: deleted_at.to_string(),
                 final_revision,
             });
+            // The completion is not required to prevent resurrection, but the
+            // mirror should describe the same history. A failure leaves the
+            // intent in place; the next read still treats it as authoritative.
+            ledger.synchronize_mirror()?;
             Ok(())
         })
+    }
+
+    /// Ensure the mirror records `command_id`, copying the local ledger when it
+    /// does not.
+    ///
+    /// A pending intent whose mirror is missing must not be used to purge: the
+    /// whole point of the mirror is that the evidence survives the database
+    /// disk. Callers therefore treat a missing mirror as a hard failure.
+    pub fn ensure_mirror_has(&mut self, command_id: &str) -> Result<(), KernelError> {
+        self.with_lock(|ledger| {
+            if ledger.lookup(command_id).is_none() {
+                return Err(unavailable(format!(
+                    "the deletion ledger has no intent for command {command_id}"
+                )));
+            }
+            let Some(mirror) = ledger.mirror.clone() else {
+                return Err(unavailable(format!(
+                    "the deletion intent {command_id} has no off-host ledger mirror; \
+                     configure one before the purge can complete"
+                )));
+            };
+            let present = if mirror.exists() {
+                let bytes = std::fs::read(&mirror).map_err(|error| {
+                    unavailable(format!(
+                        "the deletion ledger mirror {} cannot be read: {error}",
+                        mirror.display()
+                    ))
+                })?;
+                Self::from_bytes(mirror, &bytes)?
+                    .lookup(command_id)
+                    .is_some()
+            } else {
+                false
+            };
+            if !present {
+                ledger.synchronize_mirror()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Copy the local ledger to the mirror with an atomic replace.
+    ///
+    /// The local file is the authority. A mirror that records a deletion the
+    /// local file does not is never overwritten: that would destroy evidence a
+    /// restore may need, so it is reported and the caller must reconcile.
+    fn synchronize_mirror(&self) -> Result<(), KernelError> {
+        let Some(mirror) = &self.mirror else {
+            return Ok(());
+        };
+        let bytes = std::fs::read(&self.path).map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger {} cannot be read for mirroring: {error}",
+                self.path.display()
+            ))
+        })?;
+        if mirror.exists() {
+            let existing = std::fs::read(mirror).map_err(|error| {
+                unavailable(format!(
+                    "the deletion ledger mirror {} cannot be read: {error}",
+                    mirror.display()
+                ))
+            })?;
+            let parsed = Self::from_bytes(mirror.clone(), &existing)?;
+            let local: std::collections::HashSet<&str> = self
+                .entries
+                .iter()
+                .map(|entry| entry.command_id.as_str())
+                .collect();
+            if let Some(foreign) = parsed
+                .entries()
+                .iter()
+                .find(|entry| !local.contains(entry.command_id.as_str()))
+            {
+                return Err(unavailable(format!(
+                    "the deletion ledger mirror {} records command {} which {} does not; \
+                     reconcile the mirror before deleting",
+                    mirror.display(),
+                    foreign.command_id,
+                    self.path.display()
+                )));
+            }
+        }
+        write_atomic(mirror, &bytes)
     }
 
     /// Run one read-modify-append cycle under an exclusive advisory lock,
@@ -268,6 +386,7 @@ impl DeletionLedger {
         // The on-disk file is the authority; `self` may predate another
         // process's append.
         let mut fresh = Self::open(&self.path)?;
+        fresh.mirror = self.mirror.clone();
         let result = mutate(&mut fresh);
         self.entries = fresh.entries;
         self.next_sequence = fresh.next_sequence;
@@ -374,9 +493,76 @@ impl DeletionLedger {
     }
 }
 
+/// Replace a file atomically, never leaving a partial mirror behind.
+///
+/// The bytes go to a private temporary file, are flushed, then renamed over the
+/// target. The mirror is a copy, so replacing an older complete generation is
+/// the intended effect; a crash leaves either the old or the new complete file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| unavailable(format!("invalid mirror path {}", path.display())))?
+        .to_string_lossy();
+    let temp = parent.join(format!(
+        ".{name}.tmp-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp).map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger mirror {} cannot be written: {error}",
+                path.display()
+            ))
+        })?;
+        file.write_all(bytes).map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger mirror {} cannot be written: {error}",
+                path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger mirror {} cannot be flushed: {error}",
+                path.display()
+            ))
+        })?;
+        drop(file);
+        std::fs::rename(&temp, path).map_err(|error| {
+            unavailable(format!(
+                "the deletion ledger mirror {} cannot be published: {error}",
+                path.display()
+            ))
+        })?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Holds the exclusive ledger lock until dropped.
 struct LedgerLock(std::fs::File);
-
 impl Drop for LedgerLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();

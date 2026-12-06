@@ -29,7 +29,11 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn store_at(dir: &Path) -> (Arc<SqliteStore>, PathBuf, PathBuf) {
     let db = dir.join("pad.db");
     let ledger = dir.join("ledger.jsonl");
-    let store = Arc::new(SqliteStore::open_with_ledger(&db, Some(&ledger)).expect("open store"));
+    let mirror = dir.join("ledger.mirror.jsonl");
+    let store = Arc::new(
+        SqliteStore::open_with_ledger_and_mirror(&db, Some(&ledger), Some(&mirror))
+            .expect("open store"),
+    );
     (store, db, ledger)
 }
 

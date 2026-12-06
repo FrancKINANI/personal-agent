@@ -658,6 +658,10 @@ pub struct SqliteStore {
 struct Runtime {
     ledger: Option<DeletionLedger>,
     unavailable: HashSet<String>,
+    /// A store opened for a restore already holds the operator-supplied ledger,
+    /// which is itself the protected evidence; it does not need a second copy
+    /// before finishing a pending intent. A normal store does.
+    require_pending_mirror: bool,
 }
 
 impl Runtime {
@@ -689,14 +693,49 @@ impl SqliteStore {
         path: impl AsRef<Path>,
         ledger: Option<&Path>,
     ) -> Result<Self, KernelError> {
+        Self::open_internal(path, ledger, None, true)
+    }
+
+    /// Open the database with an explicit ledger and an off-host mirror.
+    ///
+    /// The mirror is written on every deletion intent and must be configured
+    /// before `project.delete` will run. `None` keeps the local-only behaviour
+    /// for read-only and test use; it does not make deletion available.
+    pub fn open_with_ledger_and_mirror(
+        path: impl AsRef<Path>,
+        ledger: Option<&Path>,
+        mirror: Option<&Path>,
+    ) -> Result<Self, KernelError> {
+        Self::open_internal(path, ledger, mirror, true)
+    }
+
+    /// Open a restored database. The ledger comes from the backup or from the
+    /// operator's newer copy, so it is already the protected evidence; a
+    /// pending intent may be finished without a second mirror.
+    pub(crate) fn open_for_restore(
+        path: impl AsRef<Path>,
+        ledger: Option<&Path>,
+    ) -> Result<Self, KernelError> {
+        Self::open_internal(path, ledger, None, false)
+    }
+
+    fn open_internal(
+        path: impl AsRef<Path>,
+        ledger: Option<&Path>,
+        mirror: Option<&Path>,
+        require_pending_mirror: bool,
+    ) -> Result<Self, KernelError> {
         let mut conn = Connection::open(path).map_err(storage)?;
         conn.execute_batch(PRAGMAS).map_err(storage)?;
         migrate(&mut conn)?;
         integrity_check(&conn)?;
-        let ledger = ledger.map(DeletionLedger::open).transpose()?;
+        let ledger = ledger
+            .map(|path| DeletionLedger::open_with_mirror(path, mirror.map(Path::to_path_buf)))
+            .transpose()?;
         let mut runtime = Runtime {
             ledger,
             unavailable: HashSet::new(),
+            require_pending_mirror,
         };
         recover(&mut conn, &mut runtime)?;
         Ok(Self {
@@ -707,23 +746,37 @@ impl SqliteStore {
 
     /// Open an in-memory database (tests).
     pub fn open_in_memory() -> Result<Self, KernelError> {
-        Self::open_memory(None)
+        Self::open_memory(None, None)
     }
 
     /// Open an in-memory database with a durable ledger (tests).
     pub fn open_in_memory_with_ledger(ledger: impl AsRef<Path>) -> Result<Self, KernelError> {
-        Self::open_memory(Some(ledger.as_ref().to_path_buf()))
+        Self::open_memory(Some(ledger.as_ref().to_path_buf()), None)
     }
 
-    fn open_memory(ledger: Option<PathBuf>) -> Result<Self, KernelError> {
+    /// Open an in-memory database with a durable ledger and its mirror (tests).
+    pub fn open_in_memory_with_ledger_and_mirror(
+        ledger: impl AsRef<Path>,
+        mirror: impl AsRef<Path>,
+    ) -> Result<Self, KernelError> {
+        Self::open_memory(
+            Some(ledger.as_ref().to_path_buf()),
+            Some(mirror.as_ref().to_path_buf()),
+        )
+    }
+
+    fn open_memory(ledger: Option<PathBuf>, mirror: Option<PathBuf>) -> Result<Self, KernelError> {
         let mut conn = Connection::open_in_memory().map_err(storage)?;
         conn.execute_batch(PRAGMAS).map_err(storage)?;
         migrate(&mut conn)?;
         integrity_check(&conn)?;
-        let ledger = ledger.map(DeletionLedger::open).transpose()?;
+        let ledger = ledger
+            .map(|path| DeletionLedger::open_with_mirror(path, mirror))
+            .transpose()?;
         let mut runtime = Runtime {
             ledger,
             unavailable: HashSet::new(),
+            require_pending_mirror: true,
         };
         recover(&mut conn, &mut runtime)?;
         Ok(Self {
@@ -806,6 +859,11 @@ fn recover(conn: &mut Connection, runtime: &mut Runtime) -> Result<(), KernelErr
     };
     let entries: Vec<LedgerEntry> = ledger.entries().to_vec();
     for entry in &entries {
+        // A pending intent is about to purge. Its evidence must already be on
+        // the protected mirror, or the purge waits until the mirror is back.
+        if entry.completion.is_none() && runtime.require_pending_mirror {
+            ledger.ensure_mirror_has(&entry.command_id)?;
+        }
         let deleted_at = entry
             .completion
             .as_ref()
@@ -2001,7 +2059,9 @@ impl Store for SqliteStore {
         }
 
         // A deletion without durable evidence outside this database is refused:
-        // a restore would otherwise resurrect the workflow silently.
+        // a restore would otherwise resurrect the workflow silently. The mirror
+        // is mandatory for this command; a local-only store can still serve
+        // reads, but it cannot delete.
         let recorded = {
             let ledger = runtime.ledger.as_ref().ok_or_else(|| {
                 unavailable(
@@ -2010,12 +2070,26 @@ impl Store for SqliteStore {
                         .into(),
                 )
             })?;
+            if ledger.mirror_path().is_none() {
+                return Err(unavailable(
+                    "project.delete requires an off-host deletion ledger mirror; \
+                     pass --ledger-mirror (or set PAD_LEDGER_MIRROR) on the protected medium"
+                        .into(),
+                ));
+            }
             ledger.lookup(&req.command_id).cloned()
         };
 
         if let Some(entry) = recorded {
             if entry.fingerprint != req.fingerprint {
                 return Err(KernelError::IdempotencyConflict);
+            }
+            // A retry after a crash may find the intent locally but not yet on
+            // the mirror. Finish the mirror write before purging.
+            if entry.completion.is_none()
+                && let Some(ledger) = runtime.ledger.as_mut()
+            {
+                ledger.ensure_mirror_has(&entry.command_id)?;
             }
             let deleted_at = entry
                 .completion

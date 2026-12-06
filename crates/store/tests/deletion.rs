@@ -132,8 +132,15 @@ fn receipt(result: pad_kernel::CommandResult) -> DeletionReceipt {
 #[test]
 fn delete_purges_children_and_keeps_a_minimal_tombstone() {
     let path = std::env::temp_dir().join(format!("pad-delete-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let store = std::sync::Arc::new(SqliteStore::open(&path).expect("open file store"));
+    let ledger = pad_store::default_ledger_path(&path);
+    let mirror = path.with_extension("mirror.jsonl");
+    for file in [&path, &ledger, &mirror] {
+        let _ = std::fs::remove_file(file);
+    }
+    let store = std::sync::Arc::new(
+        SqliteStore::open_with_ledger_and_mirror(&path, Some(&ledger), Some(&mirror))
+            .expect("open file store"),
+    );
     let service = ApplicationService::unauthenticated(store);
     let workflow_id = populated(&service);
 

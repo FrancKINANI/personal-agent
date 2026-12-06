@@ -23,8 +23,16 @@ pub fn harness() -> Harness {
         "pad-harness-ledger-{}-{nanos}.jsonl",
         std::process::id()
     ));
-    let store =
-        Arc::new(SqliteStore::open_in_memory_with_ledger(&ledger).expect("open in-memory store"));
+    let store = Arc::new(
+        SqliteStore::open_in_memory_with_ledger_and_mirror(
+            &ledger,
+            std::env::temp_dir().join(format!(
+                "pad-harness-mirror-{}-{nanos}.jsonl",
+                std::process::id()
+            )),
+        )
+        .expect("open in-memory store"),
+    );
     let service = ApplicationService::unauthenticated(store.clone());
     Harness { store, service }
 }

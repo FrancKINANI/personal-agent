@@ -255,8 +255,10 @@ were altered after creation, is refused before anything is written.
 
 `project.delete` refuses to run unless it can record the intent in an
 independent ledger first. The default is `<db>.deletion-ledger`; `--ledger`
-names another path. Using the database from section 2, recover the workflow id
-from a replay of its create command, then issue the confirmation and delete:
+names another path. It also refuses without an off-host mirror of that ledger,
+given with `--ledger-mirror` or `PAD_LEDGER_MIRROR`; the mirror must live on the
+protected backup medium. Using the database from section 2, recover the workflow
+id from a replay of its create command, then issue the confirmation and delete:
 
 ```bash
 WF=$(cargo run -q -p pad-app -- project.create --db "$db" \
@@ -296,20 +298,23 @@ cat > /tmp/delete.json <<JSON
 }
 JSON
 cargo run -q -p pad-app -- project.delete --db "$db" \
-  --command /tmp/delete.json --ledger /tmp/deletion-ledger.jsonl
+  --command /tmp/delete.json --ledger /tmp/deletion-ledger.jsonl \
+  --ledger-mirror /media/backup/ledger/deletion-ledger.jsonl
 cat /tmp/deletion-ledger.jsonl
 ```
 
 Expected: `status: completed` with a deletion receipt, and two ledger lines —
 an `intent` with the workflow, command, fingerprint and expected revision, then
-a `completion` with the final revision and timestamp. No business text is
-written. To prove recovery, copy the database before the deletion
+a `completion` with the final revision and timestamp. The mirror holds an
+identical copy. No business text is written. To prove recovery, copy the
+database before the deletion
 (`sqlite3 "$db" "VACUUM INTO '/tmp/restored.db'"`), delete, then run
 `project.list --db /tmp/restored.db --ledger /tmp/deletion-ledger.jsonl`: the
 store reapplies the ledger at open and the list is empty, while
-`deletion_tombstone` and the deletion journal row are present. Pointing
-`--ledger` at a path that cannot be written (for example a directory) fails the
-deletion with `dependency_unavailable` and leaves the workflow intact.
+`deletion_tombstone` and the deletion journal row are present. Omitting
+`--ledger-mirror` fails the deletion with `dependency_unavailable` and leaves
+the workflow intact. Pointing `--ledger` at a path that cannot be written (for
+example a directory) fails the same way.
 
 ## 13. Encrypted backup and clean-location restore
 
@@ -349,8 +354,9 @@ printf '%s' "$pass" | cargo run -q -p pad-app -- backup.create \
 Expected: `status: created`, a `pad-backup/1` manifest with both SHA-256
 digests, `ledger_sequence: 0`, and a `0600` file. `strings
 "$backupdir/instance.padbak"` does not contain the project title. Issue an
-approval for `$WF2` as in section 12, delete it with the same `$ledger`, then
-restore the backup into an empty directory and supply the newer ledger:
+approval for `$WF2` as in section 12, delete it with the same `$ledger` and a
+mirror, then restore the backup into an empty directory and supply the newer
+ledger:
 
 ```bash
 printf '%s' "$pass" | cargo run -q -p pad-app -- backup.restore \
