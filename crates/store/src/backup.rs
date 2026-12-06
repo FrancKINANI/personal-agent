@@ -53,6 +53,114 @@ pub struct RestoreOutcome {
     pub workflows: i64,
 }
 
+/// Which daily generations a prune keeps and which it treats as expired.
+#[derive(Debug, Clone)]
+pub struct PruneOutcome {
+    pub kept: Vec<PathBuf>,
+    pub expired: Vec<PathBuf>,
+    pub applied: bool,
+}
+
+/// Expire daily backup generations by the date in their file name.
+///
+/// Only regular files named exactly `YYYY-MM-DD.padbak` are candidates; a
+/// directory, a symlink, a pre-upgrade copy or any other name is left alone.
+/// The window is inclusive: a generation exactly `keep_days` old is kept. The
+/// newest generation always survives, so a long pause cannot leave the owner
+/// with no backup at all. `apply == false` is a preview.
+pub fn prune_backups(dir: &Path, keep_days: u64, apply: bool) -> Result<PruneOutcome, KernelError> {
+    if keep_days == 0 {
+        return Err(unavailable(
+            "the retention window must be at least one day".into(),
+        ));
+    }
+    let metadata = std::fs::metadata(dir).map_err(|error| {
+        unavailable(format!(
+            "the backup directory {} cannot be read: {error}",
+            dir.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(unavailable(format!(
+            "the backup path {} is not a directory",
+            dir.display()
+        )));
+    }
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day].padbak")
+        .map_err(|error| unavailable(format!("the generation name format is invalid: {error}")))?;
+    let today = time::OffsetDateTime::now_utc().date();
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|error| {
+        unavailable(format!(
+            "the backup directory {} cannot be listed: {error}",
+            dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|error| {
+            unavailable(format!(
+                "the backup directory {} cannot be listed: {error}",
+                dir.display()
+            ))
+        })?;
+        // `file_type` does not follow a symlink, so a link to a generation
+        // elsewhere can never be expired through this directory.
+        if !entry
+            .file_type()
+            .map_err(|error| {
+                unavailable(format!(
+                    "the backup entry {} cannot be inspected: {error}",
+                    entry.path().display()
+                ))
+            })?
+            .is_file()
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(date) = time::Date::parse(name, &format) else {
+            continue;
+        };
+        candidates.push((date, entry.path()));
+    }
+    candidates.sort();
+    let Some((newest, _)) = candidates.last() else {
+        return Ok(PruneOutcome {
+            kept: Vec::new(),
+            expired: Vec::new(),
+            applied: apply,
+        });
+    };
+    let newest = *newest;
+    let window = i64::try_from(keep_days).unwrap_or(i64::MAX);
+    let mut kept = Vec::new();
+    let mut expired = Vec::new();
+    for (date, path) in candidates {
+        if date == newest || (today - date).whole_days() <= window {
+            kept.push(path);
+        } else {
+            expired.push(path);
+        }
+    }
+    if apply {
+        for path in &expired {
+            std::fs::remove_file(path).map_err(|error| {
+                unavailable(format!(
+                    "the expired generation {} cannot be removed: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+    Ok(PruneOutcome {
+        kept,
+        expired,
+        applied: apply,
+    })
+}
+
 /// Write an encrypted backup of `database` and `ledger` to `out`.
 pub fn create_backup(
     database: &Path,

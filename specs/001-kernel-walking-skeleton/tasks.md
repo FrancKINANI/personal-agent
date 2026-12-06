@@ -260,6 +260,7 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T100 Pin the deployed entry point with integration tests that run the real binary: a command without a session is refused before its file is read, and a foreign backend is refused because it has no session store.
 - [x] T101 Record the selected backup medium profile: a dedicated USB 3.2 Gen 2 SSD (500 GB–1 TB) encrypted with LUKS2, mounted on demand, with a 30-day generation layout; purchase, device verification and the off-host ledger mirror remain open.
 - [x] T102 Make the off-host ledger mirror mandatory for `project.delete`: `--ledger-mirror` or `PAD_LEDGER_MIRROR`, an atomic `fsync`ed mirror replace before any purge, a refusal when the mirror is missing, unwritable or records a foreign deletion, a store that will not open on a pending intent absent from the mirror, and a restore path that treats its supplied ledger as the protected evidence. Integration tests, mutation proofs and a CLI run cover each refusal.
+- [x] T103 Expire daily backup generations with `backup.prune --backup <dir> --keep-days <n>`: a preview unless `--apply`, only exact `YYYY-MM-DD.padbak` regular files, an inclusive window, no symlink or directory following, a refusal for a zero window or a non-directory, and the newest generation always kept. Five integration tests, mutation proofs and a CLI run cover the behaviour; the physical 30-day listing remains Gate 2 evidence.
 
 ---
 

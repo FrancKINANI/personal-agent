@@ -41,7 +41,9 @@ fn usage() -> ExitCode {
          backup.create --db <path> --out <file> encrypts a snapshot and its ledger.\n\
          backup.restore --backup <file> --db <path> restores into a clean location;\n\
          --newest-ledger <path> supplies a ledger newer than the backup.\n\
-         --accept-embedded-ledger acknowledges that the backup's own ledger is current."
+         --accept-embedded-ledger acknowledges that the backup's own ledger is current.\n\
+         backup.prune --backup <dir> --keep-days <n> lists expired YYYY-MM-DD.padbak\n\
+         generations and removes them only with --apply; the newest one is kept."
     );
     ExitCode::from(2)
 }
@@ -58,6 +60,8 @@ struct Args {
     ledger_mirror: Option<String>,
     newest_ledger: Option<String>,
     accept_embedded_ledger: bool,
+    keep_days: Option<String>,
+    apply: bool,
     session: Option<String>,
 }
 
@@ -73,6 +77,8 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut ledger_mirror = None;
     let mut newest_ledger = None;
     let mut accept_embedded_ledger = false;
+    let mut keep_days = None;
+    let mut apply = false;
     let mut session = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -87,6 +93,8 @@ fn parse_args() -> Result<Args, ExitCode> {
             "--ledger-mirror" => ledger_mirror = it.next(),
             "--newest-ledger" => newest_ledger = it.next(),
             "--accept-embedded-ledger" => accept_embedded_ledger = true,
+            "--keep-days" => keep_days = it.next(),
+            "--apply" => apply = true,
             "--session" => session = it.next(),
             "-h" | "--help" => return Err(usage()),
             other if !other.starts_with('-') && operation.is_none() => {
@@ -116,6 +124,8 @@ fn parse_args() -> Result<Args, ExitCode> {
                 ledger_mirror,
                 newest_ledger,
                 accept_embedded_ledger,
+                keep_days,
+                apply,
                 session,
             }),
             _ => Err(usage()),
@@ -140,27 +150,41 @@ fn parse_args() -> Result<Args, ExitCode> {
                 ledger_mirror,
                 newest_ledger,
                 accept_embedded_ledger,
+                keep_days,
+                apply,
                 session,
             }),
             _ => Err(usage()),
         };
     }
     // Backups are operational: they read a passphrase from stdin, never a
-    // command file, and they never touch the kernel's command journal.
+    // command file, and they never touch the kernel's command journal. Pruning
+    // works on a directory and needs no database or passphrase.
     if matches!(
         operation.as_deref(),
-        Some("backup.create" | "backup.restore")
+        Some("backup.create" | "backup.restore" | "backup.prune")
     ) {
-        let valid = match (backend.as_str(), db.as_deref()) {
-            ("sqlite", Some(path)) if !path.trim().is_empty() => match operation.as_deref() {
-                Some("backup.create") => {
-                    out.as_deref().is_some_and(|value| !value.trim().is_empty())
-                }
-                _ => backup
+        let valid = if operation.as_deref() == Some("backup.prune") {
+            backend == "sqlite"
+                && backup
                     .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty()),
-            },
-            _ => false,
+                    .is_some_and(|value| !value.trim().is_empty())
+                && keep_days
+                    .as_deref()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|days| days > 0)
+        } else {
+            match (backend.as_str(), db.as_deref()) {
+                ("sqlite", Some(path)) if !path.trim().is_empty() => match operation.as_deref() {
+                    Some("backup.create") => {
+                        out.as_deref().is_some_and(|value| !value.trim().is_empty())
+                    }
+                    _ => backup
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty()),
+                },
+                _ => false,
+            }
         };
         if !valid {
             return Err(usage());
@@ -177,6 +201,8 @@ fn parse_args() -> Result<Args, ExitCode> {
             ledger_mirror,
             newest_ledger,
             accept_embedded_ledger,
+            keep_days,
+            apply,
             session,
         });
     }
@@ -198,6 +224,8 @@ fn parse_args() -> Result<Args, ExitCode> {
                     ledger_mirror,
                     newest_ledger,
                     accept_embedded_ledger,
+                    keep_days,
+                    apply,
                     session,
                 })
             }
@@ -222,6 +250,8 @@ fn parse_args() -> Result<Args, ExitCode> {
                 ledger_mirror,
                 newest_ledger,
                 accept_embedded_ledger,
+                keep_days,
+                apply,
                 session,
             })
         }
@@ -237,6 +267,8 @@ fn parse_args() -> Result<Args, ExitCode> {
             ledger_mirror,
             newest_ledger,
             accept_embedded_ledger,
+            keep_days,
+            apply,
             session,
         }),
         _ => Err(usage()),
@@ -522,6 +554,34 @@ fn close_session(db: &str, session: Option<&str>) -> ExitCode {
     }
 }
 
+/// List, and optionally remove, expired daily backup generations.
+///
+/// The command is a preview unless `--apply` is present. It never deletes the
+/// newest generation and never follows a name it did not create itself.
+fn backup_prune(dir: &str, keep_days: &str, apply: bool) -> ExitCode {
+    let days: u64 = keep_days.parse().expect("validated by the parser");
+    match pad_store::backup::prune_backups(std::path::Path::new(dir), days, apply) {
+        Ok(outcome) => {
+            let paths = |items: &[std::path::PathBuf]| {
+                items
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+            };
+            let out = json!({
+                "operation": "backup.prune",
+                "status": if apply { "pruned" } else { "preview" },
+                "keep_days": days,
+                "kept": paths(&outcome.kept),
+                "expired": paths(&outcome.expired),
+            });
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => local_failure("backup.prune", &error),
+    }
+}
+
 /// Write an encrypted backup and print its manifest. The passphrase is read
 /// from stdin; the backup target must not already exist.
 fn backup_create(db: &str, ledger: Option<&str>, out: &str) -> ExitCode {
@@ -636,6 +696,13 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(code) => return code,
     };
+    if args.operation == "backup.prune" {
+        return backup_prune(
+            args.backup.as_deref().expect("validated by the parser"),
+            args.keep_days.as_deref().expect("validated by the parser"),
+            args.apply,
+        );
+    }
     if args.operation == "backup.create" {
         return backup_create(
             args.db.as_deref().expect("validated by the parser"),

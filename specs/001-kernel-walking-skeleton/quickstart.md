@@ -377,3 +377,22 @@ the backup and could resurrect a deleted workflow. The command file is read only
 after the backend and session token are checked, and a command larger than
 1 MiB is refused. Sessions and pending approvals found in the backup are revoked
 or expired; open a new session on the restored database to read it.
+
+## 14. Expire daily backup generations
+
+Daily generations are named `YYYY-MM-DD.padbak` in the backup directory.
+Pruning is a preview until `--apply` is present:
+
+```bash
+cargo run -q -p pad-app -- backup.prune \
+  --backup "$backupdir" --keep-days 30
+cargo run -q -p pad-app -- backup.prune \
+  --backup "$backupdir" --keep-days 30 --apply
+```
+
+Expected: the preview prints `status: preview` with the `kept` and `expired`
+lists and removes nothing; the second run prints `status: pruned`. Only regular
+files named exactly `YYYY-MM-DD.padbak` older than the inclusive window are
+removed. Symlinks, directories, the `ledger/` mirror, other names such as
+pre-upgrade copies, and the newest generation always survive. A zero window or
+a path that is not a directory is refused with `dependency_unavailable`.
