@@ -56,5 +56,7 @@ jobs:
         run: cargo build --workspace --locked
       - name: Run the workspace tests
         run: cargo test --workspace --locked
+      - name: Rehearse a backup and a clean-location restore
+        run: python3 scripts/backup-rehearsal.py --app target/debug/pad-app --workflows 20 --tasks 1 --events 2
       - name: Run the PostgreSQL adapter test
         run: cargo test -p pad-store --locked adapter_runs_the_workflow_and_task_lifecycle -- --ignored

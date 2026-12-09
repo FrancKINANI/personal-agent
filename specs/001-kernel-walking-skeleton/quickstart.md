@@ -396,3 +396,23 @@ files named exactly `YYYY-MM-DD.padbak` older than the inclusive window are
 removed. Symlinks, directories, the `ledger/` mirror, other names such as
 pre-upgrade copies, and the newest generation always survive. A zero window or
 a path that is not a directory is refused with `dependency_unavailable`.
+
+## 15. Measure a storage-scale restore
+
+`scripts/backup-rehearsal.py` builds a synthetic database, then uses the real
+binary to back it up and restore it into a clean location, reporting wall time
+and peak RSS as JSON:
+
+```bash
+cargo build --release -p pad-app
+python3 scripts/backup-rehearsal.py \
+  --workflows 5000 --tasks 10 --events 50 \
+  --report /tmp/pad-rehearsal.json
+```
+
+Expected: `"passed": true`, identical row counts in source and restore,
+`integrity_check: ok`, `no_plaintext_title: true`, and `rto_seconds` from the
+restore. The rows are inserted directly, so this measures storage, memory and
+RTO, not command semantics. The script chooses `target/release/pad-app` when it
+exists (`--app` or `PAD_APP` overrides). Its passphrase lives only in memory and
+the rehearsal backup is throwaway. CI runs a 20-workflow smoke version.

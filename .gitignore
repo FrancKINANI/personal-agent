@@ -3,3 +3,6 @@
 # The documentation repository is checked out separately (nested here locally,
 # in .docs/ on CI) and has its own history and remote.
 /architecture/
+
+# Python bytecode from the rehearsal helper.
+__pycache__/
