@@ -42,6 +42,29 @@ bootstrap is refused with `forbidden`. Every command below carries
 `PAD_SESSION`; without it, or with an expired or revoked token, the kernel
 returns `unauthenticated` before reading the command.
 
+Change the passphrase with the acting session in `PAD_SESSION` (or `--session`);
+the old and new secrets are read from stdin, old line first:
+
+```bash
+new='a different correct horse battery staple'
+printf '%s\n%s\n' "$pass" "$new" | cargo run -q -p pad-app -- owner.rotate --db "$db"
+pass=$new
+```
+
+Expected: `status: rotated` with the same `principal_id` and the number of
+`revoked_sessions`. The acting session stays valid; every other session is
+revoked, and the old passphrase is refused from then on. A wrong old passphrase,
+a new one under 15 characters, or a missing/expired/revoked session changes
+nothing. Without a token the CLI refuses before reading stdin.
+
+There is no in-application reset. If the passphrase is lost and no session is
+live, recover offline: stop the CLI, copy the database, run
+`DELETE FROM session; DELETE FROM principal;` against the copy with `sqlite3`,
+then `owner.bootstrap` again. The new owner gets a new `principal_id`; rows
+written before recovery keep the old one. A restored backup is the other route:
+the passphrase current at snapshot time still opens a session on the restored
+copy, and the sessions the snapshot held are revoked by the restore.
+
 ```bash
 cat > /tmp/cmd.json <<JSON
 {

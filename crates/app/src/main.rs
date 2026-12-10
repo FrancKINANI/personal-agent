@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pad_domain::KernelCommand;
-use pad_kernel::ApplicationService;
+use pad_kernel::{ApplicationService, SessionAuthority};
 use pad_store::SqliteStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -29,6 +29,8 @@ fn usage() -> ExitCode {
          setup:  owner.bootstrap --db <path>   (passphrase on stdin)\n\
          \tsession.open --db <path>      (passphrase on stdin, prints a token)\n\
          \tsession.close --db <path>     (token on stdin, or --session)\n\
+         \towner.rotate --db <path>      (old passphrase, then new one on stdin;\n\
+         \t                               a live session proves the caller)\n\
          \n\
          --out writes the bytes of an `archive.create` result; the default is the\n\
          file name the kernel chose, in the current directory.\n\
@@ -135,7 +137,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     // command file. They are local-only because they need the SQLite store.
     if matches!(
         operation.as_deref(),
-        Some("owner.bootstrap" | "session.open" | "session.close")
+        Some("owner.bootstrap" | "owner.rotate" | "session.open" | "session.close")
     ) {
         return match (backend.as_str(), db.as_deref()) {
             ("sqlite", Some(path)) if !path.trim().is_empty() => Ok(Args {
@@ -519,6 +521,77 @@ fn open_session(db: &str) -> ExitCode {
     }
 }
 
+/// Replace the owner passphrase.
+///
+/// The acting session is resolved from `--session` or `PAD_SESSION` and is
+/// checked by the store before any secret is read, so an unproven caller
+/// cannot make the CLI consume two lines of attacker-supplied stdin. The old
+/// passphrase is re-proved inside the same transaction that installs the new
+/// hash and revokes the owner's other sessions.
+fn rotate_owner(db: &str, session: Option<&str>) -> ExitCode {
+    let token = match session {
+        Some(token) if !token.trim().is_empty() => token.to_string(),
+        _ => std::env::var("PAD_SESSION").unwrap_or_default(),
+    };
+    if token.trim().is_empty() {
+        let out = error_envelope(
+            Some(""),
+            Some("owner.rotate"),
+            "unauthenticated",
+            "no session token; run `session.open` and pass --session or set PAD_SESSION",
+            false,
+        );
+        println!("{out}");
+        return ExitCode::from(1);
+    }
+    let store = match SqliteStore::open(db) {
+        Ok(store) => store,
+        Err(error) => return local_failure("owner.rotate", &error),
+    };
+    // Prove the caller before consuming two lines of stdin: an unproven caller
+    // must not be able to make the CLI read secrets on its behalf. The store
+    // proves the session again inside the rotation transaction.
+    if let Err(error) = store.authenticate(&token) {
+        return local_failure("owner.rotate", &error);
+    }
+    let old = match read_secret("old owner passphrase") {
+        Ok(value) => value,
+        Err(message) => return secret_failure("owner.rotate", &message),
+    };
+    let new = match read_secret("new owner passphrase") {
+        Ok(value) => value,
+        Err(message) => return secret_failure("owner.rotate", &message),
+    };
+    match store.rotate_passphrase(&token, &old, &new) {
+        Ok(rotation) => {
+            println!(
+                "{}",
+                json!({
+                    "status": "rotated",
+                    "operation": "owner.rotate",
+                    "principal_id": rotation.principal_id,
+                    "revoked_sessions": rotation.revoked_sessions,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => local_failure("owner.rotate", &error),
+    }
+}
+
+/// Report a refused secret read before any store work starts.
+fn secret_failure(operation: &str, message: &str) -> ExitCode {
+    let out = error_envelope(
+        Some(""),
+        Some(operation),
+        "invalid_envelope",
+        message,
+        false,
+    );
+    println!("{out}");
+    ExitCode::from(1)
+}
+
 /// Revoke a session. The token is read from `--session` or stdin.
 fn close_session(db: &str, session: Option<&str>) -> ExitCode {
     let token = match session {
@@ -724,6 +797,12 @@ fn main() -> ExitCode {
     }
     if args.operation == "owner.bootstrap" {
         return bootstrap_owner(args.db.as_deref().expect("validated by the parser"));
+    }
+    if args.operation == "owner.rotate" {
+        return rotate_owner(
+            args.db.as_deref().expect("validated by the parser"),
+            args.session.as_deref(),
+        );
     }
     if args.operation == "session.open" {
         return open_session(args.db.as_deref().expect("validated by the parser"));

@@ -10,7 +10,7 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use pad_domain::{KernelError, now_rfc3339};
 use pad_kernel::SessionAuthority;
-use rusqlite::{ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -44,6 +44,14 @@ pub struct Session {
     pub expires_at: String,
 }
 
+/// The outcome of a passphrase rotation.
+#[derive(Debug, Clone)]
+pub struct Rotation {
+    pub principal_id: String,
+    /// Sessions other than the acting one that this rotation revoked.
+    pub revoked_sessions: usize,
+}
+
 /// Hash a passphrase into a PHC string (`$argon2id$...`), salted per call.
 fn hash_passphrase(passphrase: &str) -> Result<String, KernelError> {
     let salt = SaltString::encode_b64(&random_bytes::<16>()?)
@@ -63,6 +71,23 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], KernelError> {
 }
 
 /// Verify against the stored PHC string. Argon2 compares in constant time.
+/// Enforce the one passphrase policy shared by bootstrap and rotation, so the
+/// floor cannot drift between the two paths.
+fn check_passphrase(passphrase: &str) -> Result<(), KernelError> {
+    let length = passphrase.chars().count();
+    if length < MIN_PASSPHRASE_CHARS {
+        return Err(KernelError::Forbidden(format!(
+            "the owner passphrase must be at least {MIN_PASSPHRASE_CHARS} characters"
+        )));
+    }
+    if length > MAX_PASSPHRASE_CHARS {
+        return Err(KernelError::Forbidden(format!(
+            "the owner passphrase must be at most {MAX_PASSPHRASE_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
 fn verify_passphrase(passphrase: &str, stored: &str) -> Result<bool, KernelError> {
     let parsed = PasswordHash::new(stored).map_err(|error| {
         KernelError::Internal(format!("stored passphrase hash is unreadable: {error}"))
@@ -94,23 +119,17 @@ fn refused(reason: impl Into<String>) -> KernelError {
     KernelError::Unauthenticated(reason.into())
 }
 
+fn storage(error: rusqlite::Error) -> KernelError {
+    KernelError::StorageUnavailable(error.to_string())
+}
+
 impl SqliteStore {
     /// Create the single owner from a passphrase. Refuses when one exists.
     ///
     /// Returns the stable principal identifier; the passphrase itself is never
     /// stored, logged or returned.
     pub fn bootstrap_owner(&self, passphrase: &str) -> Result<String, KernelError> {
-        let length = passphrase.chars().count();
-        if length < MIN_PASSPHRASE_CHARS {
-            return Err(KernelError::Forbidden(format!(
-                "the owner passphrase must be at least {MIN_PASSPHRASE_CHARS} characters"
-            )));
-        }
-        if length > MAX_PASSPHRASE_CHARS {
-            return Err(KernelError::Forbidden(format!(
-                "the owner passphrase must be at most {MAX_PASSPHRASE_CHARS} characters"
-            )));
-        }
+        check_passphrase(passphrase)?;
         let hash = hash_passphrase(passphrase)?;
         let principal_id = pad_domain::new_id("owner");
 
@@ -182,6 +201,57 @@ impl SqliteStore {
         })
     }
 
+    /// Replace the owner passphrase after re-proving the old one.
+    ///
+    /// The acting session must be live. The new hash and the revocation of every
+    /// other session commit together, so a failed attempt changes nothing. The
+    /// verification and the re-hash deliberately run inside the immediate
+    /// transaction: that keeps the check-and-swap atomic if another rotation
+    /// starts at the same time. Rotation is rare, so the write pause is
+    /// acceptable; `session.open` still verifies outside the lock.
+    pub fn rotate_passphrase(
+        &self,
+        token: &str,
+        old_passphrase: &str,
+        new_passphrase: &str,
+    ) -> Result<Rotation, KernelError> {
+        check_passphrase(new_passphrase)?;
+
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let principal_id = authenticate_on(&tx, token)?;
+        let stored: String = tx
+            .query_row(
+                "SELECT passphrase_hash FROM principal WHERE principal_id = ?1",
+                params![principal_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if !verify_passphrase(old_passphrase, &stored)? {
+            return Err(refused("the old passphrase does not match"));
+        }
+        let hash = hash_passphrase(new_passphrase)?;
+        tx.execute(
+            "UPDATE principal SET passphrase_hash = ?2 WHERE principal_id = ?1",
+            params![principal_id, hash],
+        )
+        .map_err(storage)?;
+        let revoked = tx
+            .execute(
+                "UPDATE session SET revoked_at = ?3
+                 WHERE principal_id = ?1 AND token_hash <> ?2 AND revoked_at IS NULL",
+                params![principal_id, token_digest(token), now_rfc3339()],
+            )
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(Rotation {
+            principal_id,
+            revoked_sessions: revoked,
+        })
+    }
+
     /// Revoke a session. Idempotent: an unknown or already-closed token is not
     /// an error, because revocation should never fail because it ran twice.
     pub fn close_session(&self, token: &str) -> Result<(), KernelError> {
@@ -196,6 +266,36 @@ impl SqliteStore {
     }
 }
 
+/// Resolve a bearer token against one connection.
+///
+/// Extracted so a transaction can prove the acting session without taking the
+/// store lock a second time.
+fn authenticate_on(conn: &Connection, token: &str) -> Result<String, KernelError> {
+    if token.is_empty() {
+        return Err(refused("no session token presented"));
+    }
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT principal_id, expires_at, revoked_at FROM session WHERE token_hash = ?1",
+            params![token_digest(token)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((principal_id, expires_at, revoked_at)) = row else {
+        return Err(refused("unknown session"));
+    };
+    if revoked_at.is_some() {
+        return Err(refused("session revoked"));
+    }
+    let expires = OffsetDateTime::parse(&expires_at, &Rfc3339)
+        .map_err(|error| KernelError::Internal(format!("stored expiry is unreadable: {error}")))?;
+    if expires <= OffsetDateTime::now_utc() {
+        return Err(refused("session expired"));
+    }
+    Ok(principal_id)
+}
+
 impl SessionAuthority for SqliteStore {
     /// Resolve a bearer token to the one principal it proves.
     ///
@@ -205,32 +305,8 @@ impl SessionAuthority for SqliteStore {
     /// The lookup is by digest, so the database never holds a usable bearer
     /// value.
     fn authenticate(&self, token: &str) -> Result<String, KernelError> {
-        if token.is_empty() {
-            return Err(refused("no session token presented"));
-        }
-        let row: Option<(String, String, Option<String>)> = {
-            let conn = self.lock()?;
-            conn.query_row(
-                "SELECT principal_id, expires_at, revoked_at FROM session WHERE token_hash = ?1",
-                params![token_digest(token)],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(|error| KernelError::StorageUnavailable(error.to_string()))?
-        };
-        let Some((principal_id, expires_at, revoked_at)) = row else {
-            return Err(refused("unknown session"));
-        };
-        if revoked_at.is_some() {
-            return Err(refused("session revoked"));
-        }
-        let expires = OffsetDateTime::parse(&expires_at, &Rfc3339).map_err(|error| {
-            KernelError::Internal(format!("stored expiry is unreadable: {error}"))
-        })?;
-        if expires <= OffsetDateTime::now_utc() {
-            return Err(refused("session expired"));
-        }
-        Ok(principal_id)
+        let conn = self.lock()?;
+        authenticate_on(&conn, token)
     }
 }
 
@@ -239,6 +315,142 @@ mod tests {
     use super::*;
 
     const PASS: &str = "correct horse battery staple";
+    const NEW_PASS: &str = "a different correct horse battery staple";
+
+    fn stored_hash(store: &SqliteStore) -> String {
+        store
+            .lock()
+            .expect("lock")
+            .query_row("SELECT passphrase_hash FROM principal", [], |row| {
+                row.get(0)
+            })
+            .expect("stored hash")
+    }
+
+    #[test]
+    fn rotation_rehashes_and_revokes_every_other_session() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let principal_id = store.bootstrap_owner(PASS).expect("bootstrap");
+        let acting = store.open_session(PASS).expect("acting session");
+        let other = store.open_session(PASS).expect("other session");
+
+        let rotation = store
+            .rotate_passphrase(&acting.token, PASS, NEW_PASS)
+            .expect("rotate");
+
+        assert_eq!(rotation.principal_id, principal_id);
+        assert_eq!(rotation.revoked_sessions, 1);
+        assert_eq!(
+            store.authenticate(&acting.token).expect("acting session"),
+            principal_id,
+            "the session that performed the change stays usable"
+        );
+        match store.authenticate(&other.token) {
+            Err(KernelError::Unauthenticated(reason)) => {
+                assert!(reason.contains("revoked"), "{reason}")
+            }
+            other => panic!("another session must be revoked, got {other:?}"),
+        }
+        assert!(
+            store.open_session(PASS).is_err(),
+            "the old passphrase must stop working"
+        );
+        let fresh = store.open_session(NEW_PASS).expect("new session");
+        assert_eq!(fresh.principal_id, principal_id);
+    }
+
+    #[test]
+    fn a_wrong_old_passphrase_changes_nothing() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store.bootstrap_owner(PASS).expect("bootstrap");
+        let acting = store.open_session(PASS).expect("session");
+        let before = stored_hash(&store);
+
+        match store.rotate_passphrase(&acting.token, "not the old passphrase", NEW_PASS) {
+            Err(KernelError::Unauthenticated(reason)) => {
+                assert!(reason.contains("old passphrase"), "{reason}")
+            }
+            other => panic!("expected an old-passphrase refusal, got {other:?}"),
+        }
+
+        assert_eq!(stored_hash(&store), before, "the hash is untouched");
+        assert!(
+            store.authenticate(&acting.token).is_ok(),
+            "the acting session survives a failed attempt"
+        );
+        assert!(
+            store.open_session(PASS).is_ok(),
+            "the old passphrase still works"
+        );
+    }
+
+    #[test]
+    fn a_weak_new_passphrase_changes_nothing() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store.bootstrap_owner(PASS).expect("bootstrap");
+        let acting = store.open_session(PASS).expect("session");
+        let before = stored_hash(&store);
+
+        match store.rotate_passphrase(&acting.token, PASS, "too short") {
+            Err(KernelError::Forbidden(reason)) => {
+                assert!(reason.contains("15 characters"), "{reason}")
+            }
+            other => panic!("expected a weak-passphrase refusal, got {other:?}"),
+        }
+
+        assert_eq!(stored_hash(&store), before);
+        assert!(store.open_session(PASS).is_ok());
+    }
+
+    #[test]
+    fn rotation_requires_a_live_acting_session() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store.bootstrap_owner(PASS).expect("bootstrap");
+
+        match store.rotate_passphrase("sess_unknown", PASS, NEW_PASS) {
+            Err(KernelError::Unauthenticated(reason)) => {
+                assert!(reason.contains("unknown session"), "{reason}")
+            }
+            other => panic!("expected an unknown-session refusal, got {other:?}"),
+        }
+
+        let revoked = store.open_session(PASS).expect("session");
+        store.close_session(&revoked.token).expect("close");
+        match store.rotate_passphrase(&revoked.token, PASS, NEW_PASS) {
+            Err(KernelError::Unauthenticated(reason)) => {
+                assert!(reason.contains("revoked"), "{reason}")
+            }
+            other => panic!("expected a revoked-session refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_documented_offline_recovery_rebootstraps_the_owner() {
+        // The policy is "a database copy plus a new bootstrap", executed offline
+        // by the owner. This pins the exact steps so the documented procedure
+        // cannot drift from the schema: remove the sessions, remove the single
+        // principal row, then bootstrap. Historical commands keep their old
+        // `principal_id` strings, which is why recovery changes the owner id.
+        let store = SqliteStore::open_in_memory().expect("store");
+        store.bootstrap_owner(PASS).expect("bootstrap");
+        store.open_session(PASS).expect("session");
+
+        {
+            let conn = store.lock().expect("lock");
+            conn.execute("DELETE FROM session", [])
+                .expect("clear sessions");
+            conn.execute("DELETE FROM principal", [])
+                .expect("clear the principal");
+        }
+
+        let recovered = store.bootstrap_owner(NEW_PASS).expect("re-bootstrap");
+        let session = store.open_session(NEW_PASS).expect("new session");
+        assert_eq!(session.principal_id, recovered);
+        assert!(
+            store.open_session(PASS).is_err(),
+            "the lost passphrase stays unusable after recovery"
+        );
+    }
 
     #[test]
     fn a_token_is_stored_only_as_its_digest_and_expires() {

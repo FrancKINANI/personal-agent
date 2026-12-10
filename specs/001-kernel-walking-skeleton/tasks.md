@@ -263,6 +263,12 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T103 Expire daily backup generations with `backup.prune --backup <dir> --keep-days <n>`: a preview unless `--apply`, only exact `YYYY-MM-DD.padbak` regular files, an inclusive window, no symlink or directory following, a refusal for a zero window or a non-directory, and the newest generation always kept. Five integration tests, mutation proofs and a CLI run cover the behaviour; the physical 30-day listing remains Gate 2 evidence.
 - [x] T104 Add `scripts/backup-rehearsal.py`: seed a synthetic storage-scale database, run the real binary for `backup.create` and `backup.restore`, measure wall time and peak RSS, verify counts and integrity, check the sealed file for plaintext, and emit a JSON report. A release-binary run at 5,000 workflows / 305,000 rows recorded 1.22 s create and 1.08 s restore; a 20-workflow version runs in CI. The physical-medium and largest-dataset run remains Gate 2.
 
+## Phase 25: Passphrase rotation and offline recovery
+
+- [x] T105 Implement `SqliteStore::rotate_passphrase`: one immediate transaction that re-authenticates the acting session, re-verifies the old passphrase, installs a new Argon2id hash under the 15-character floor, and revokes every other live session of the owner. A wrong old passphrase, a weak new one, or an unknown, expired or revoked acting session changes nothing. Five store tests cover each refusal and the successful path.
+- [x] T106 Expose `owner.rotate --db <path>` in the CLI, resolving the acting session from `--session` or `PAD_SESSION` and proving it before either secret is read, then reading the old and new passphrases from stdin. Two entry-point tests run the real binary: the pre-check refusal leaves stdin unread, and the full path re-hashes, revokes the other session, refuses the old passphrase afterwards, and keeps the acting session usable.
+- [x] T107 Document and pin the recovery policy: no in-application reset, since a command that rewrites the owner without a passphrase is an unauthenticated root key; the documented procedure is offline — copy the database, delete every `session` and the single `principal` row, bootstrap again under a new `principal_id`; a restored backup keeps its snapshot passphrase and revokes the sessions it held; rotation does not reach old generations. A store test executes the documented steps, and eight mutations across verification, re-hash, floor, revocation, the CLI pre-check and recovery each turn a test red.
+
 ---
 
 ## Historical verification record
@@ -442,6 +448,32 @@ workflow was deleted, and the restore with the newer ledger completed in
 0.688 s with zero workflows, one tombstone and the deletion journal row; the
 old session was refused. This is a toy-size RTO observation; the physical
 medium and production-size restore remain deployment evidence.
+
+Current verification after T105-T107:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 158 tests passed, 0 failed, 1 ignored (the PostgreSQL integration test, which CI runs against a disposable loopback database) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| contract check | no drift; rotation adds no wire contract |
+
+Rotation and recovery are proven by five store tests and two entry-point tests.
+The store tests cover the re-hash plus revocation of the other sessions, a wrong
+old passphrase that changes nothing, a weak new passphrase that changes nothing,
+an unknown or revoked acting session, and the documented offline recovery; the
+entry-point tests run the real binary and prove the session is checked before
+stdin is read. Mutation proofs: skipping the old-passphrase verification,
+installing the stored hash instead of a new one, dropping the length floor,
+revoking no session, revoking the acting session, ignoring a revoked token,
+moving the CLI pre-check after the secret read, and deleting only the sessions
+during recovery each turn at least one test red.
+
+CLI run on a temporary database: `owner.bootstrap`, then `owner.rotate` with the
+old and new passphrases and a live session printed `status: rotated`,
+`principal_id` unchanged and `revoked_sessions: 0` (the acting session was the
+only one); `session.open` with the old passphrase was refused with
+`unauthenticated`, and the new passphrase opened a session.
 
 ## Dependencies & Execution Order
 
