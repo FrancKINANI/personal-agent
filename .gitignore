@@ -6,3 +6,8 @@
 
 # Python bytecode from the rehearsal helper.
 __pycache__/
+
+# Local assistant/spec tooling directories.
+/.devcontainer/
+/.specify/
+/.pi/
