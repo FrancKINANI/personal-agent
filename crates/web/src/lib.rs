@@ -125,7 +125,10 @@ impl Web {
         } else {
             Err(Response::html(
                 403,
-                pages::forbidden("the Origin header does not name this listener"),
+                pages::forbidden(&format!(
+                    "the Origin header ({origin}) does not name this listener (expected http://127.0.0.1:{} or http://localhost:{}); open the interface in a normal browser tab, not an embedded preview",
+                    self.port, self.port
+                )),
             ))
         }
     }
@@ -846,11 +849,32 @@ mod tests {
             "/login",
             &[
                 ("host", "127.0.0.1:8787"),
-                ("origin", "http://evil.example"),
+                ("origin", "http://evil.example/\"<script>"),
             ],
             b"passphrase=x".to_vec(),
         ));
         assert_eq!(response.status, 403);
+        assert!(response.body.contains("does not name this listener"));
+        assert!(
+            response.body.contains("normal browser tab"),
+            "the refusal points a browser preview at a normal tab"
+        );
+        assert!(!response.body.contains("<script>"));
+        assert!(response.body.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn an_opaque_null_origin_is_refused_with_guidance() {
+        let response = web().handle(&request(
+            Method::Post,
+            "/login",
+            &[("host", "127.0.0.1:8787"), ("origin", "null")],
+            b"passphrase=x".to_vec(),
+        ));
+        assert_eq!(response.status, 403);
+        assert!(response.body.contains("Origin header (null)"));
+        assert!(response.body.contains("expected http://127.0.0.1:8787"));
+        assert!(response.body.contains("normal browser tab"));
     }
 
     #[test]

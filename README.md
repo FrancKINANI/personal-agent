@@ -13,8 +13,9 @@ disagree, the documents win and the code is brought back to them.
 
 - `crates/domain` — command and state types, state machines, no I/O
 - `crates/kernel` — schema validation and the application service
-- `crates/store` — SQLite and PostgreSQL persistence adapters
+- `crates/store` — SQLite and PostgreSQL persistence adapters, identity, deletion ledger and encrypted backup
 - `crates/app` — the `pad-app` CLI adapter, which requires a proven owner session
+- `crates/web` — the `pad-web` loopback owner interface, server-rendered HTML with no script or framework
 - `contracts/` — vendored copy of the canonical contracts from
   `personal-agent-architecture`; never edit it, change the source instead
 - `specs/` — Spec Kit feature artifacts (specification, plan, tasks, quickstart)
@@ -27,8 +28,9 @@ mise run build        # cargo build --workspace
 mise run test         # cargo test --workspace
 ```
 
-End-to-end command-line scenarios are in
-[`specs/001-kernel-walking-skeleton/quickstart.md`](specs/001-kernel-walking-skeleton/quickstart.md).
+End-to-end command-line and local web scenarios are in
+[`specs/001-kernel-walking-skeleton/quickstart.md`](specs/001-kernel-walking-skeleton/quickstart.md);
+section 16 starts the loopback owner interface (`pad-web`).
 
 Current implementation status, the evidence behind each slice and the ordered
 next gates are recorded in the documentation repository's
@@ -71,7 +73,15 @@ secret the check is skipped, and nothing else in the workflow is affected.
 
 ## Status
 
-The kernel is a foundation, not a product: the CLI is an engineering adapter,
-not the owner-facing interface, there is no deployment, and it must not hold
-real project data. Implemented operations, refusals and their limits are
-recorded in the feature specification and in `tasks.md`.
+The deterministic kernel foundation is implemented, but it is not pilot-ready:
+all schema-defined operations run through the kernel with one local owner
+(Argon2id passphrase and opaque sessions), archive creation, verification and
+import, a fail-closed deletion ledger with its mandatory off-host mirror,
+encrypted backups and clean-location restore, and the loopback-only owner
+interface `pad-web`. The `pad-app` CLI remains the scriptable engineering
+adapter. There is no remote deployment; `pad-web` binds `127.0.0.1` only. It
+must not hold real project data until gate 2's physical backup and ledger medium
+and production-size restore evidence are recorded. The agent runtime, modules,
+models and external effects are not implemented. Implemented operations,
+refusals and their limits are recorded in the feature specification,
+`tasks.md`, and the documentation repository's `IMPLEMENTATION_STATUS.md`.

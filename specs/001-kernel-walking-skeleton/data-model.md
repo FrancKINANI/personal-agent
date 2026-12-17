@@ -56,6 +56,9 @@ Field names and constraints mirror `contracts/core-contracts.schema.json`
 - **archive.create**: empty object. The envelope carries neither
   `workflow_id` nor `expected_revision`: an archive always covers the whole
   owner's instance.
+- **archive.import**: `mode` (`preview` or `apply`) and `sha256` of the container
+  whose bytes travel beside the command. The envelope carries neither
+  `workflow_id` nor `expected_revision`.
 
 ## Workflow (persisted)
 
@@ -141,7 +144,9 @@ state it belongs to. There is no approval record, tombstone, command-log row,
 secret or foreign workflow. `events.json` is the workflow history verbatim, so an
 `approval.issued` event archived while its approval was pending still carries
 that approval's identifier and scope: the archive holds history, never a pending
-approval a restore could consume. The archive is plaintext and has no import yet.
+approval a restore could consume. The archive is plaintext; the encrypted
+backup in `backup.create` is a separate container that also carries the deletion
+ledger.
 
 ## Archive verification (computed, not persisted)
 
@@ -161,6 +166,60 @@ kernel keeps no state and opens no store. It derives every fact from the bytes:
 The report carries the manifest facts, one verified entry per file, and the
 digest and size of the container. The digest matches `sha256sum`; it identifies
 the file but proves nothing about who produced it.
+
+## Archive import (write path into an empty instance)
+
+`archive.import` carries `mode` (`preview` or `apply`) and the container's
+`sha256` in the command input; the container bytes travel beside the command
+like a session token. The kernel verifies the bytes with the same pass that
+`archive.inspect` uses and refuses any mismatch with the announced digest before
+touching storage. `preview` writes nothing and returns `applied: false` with the
+inspection report. `apply` re-runs verification and restores `workflows.json`
+and `events.json` in one transaction only into an empty instance, refuses any
+identifier collision by naming the colliding workflow, rebinds restored
+workflows to the importing principal, and imports no session, grant, approval
+row or command journal. The import's own idempotency lives in the command
+journal; the archived `events.json` remains history verbatim and any archived
+`approval.issued` event cannot become a consumable confirmation.
+
+## Principal and Session (persisted)
+
+| Field | Type | Rule |
+|---|---|---|
+| `principal_id` | id | primary key; exactly one row enforced by `singleton UNIQUE CHECK (singleton = 1)` |
+| `passphrase_hash` | string | Argon2id PHC string; the passphrase itself is never stored |
+| `created_at` | timestamp | RFC 3339 UTC |
+
+| Field | Type | Rule |
+|---|---|---|
+| `token_hash` | string | primary key; SHA-256 of the opaque 256-bit session token, never the token |
+| `principal_id` | id | foreign key to the single principal |
+| `created_at` / `expires_at` | timestamp | RFC 3339 UTC; lifetime 12 hours |
+| `revoked_at` | timestamp \| null | set on sign-out or passphrase rotation for other sessions |
+
+`owner.rotate` re-verifies the old passphrase and installs a new hash while
+revoking every other live session in the same transaction. Recovery is offline:
+delete the `session` and `principal` rows and bootstrap a new owner.
+
+## Deletion ledger and backup
+
+`project.delete` appends a minimal intent (`workflow_id`, `command_id`,
+fingerprint, `expected_revision`, sequence) to an append-only JSONL ledger,
+copies it to the mandatory off-host mirror with a private `0600` temporary file,
+`fsync` and atomic rename, and only then purges; a completion record follows the
+commit. Each ledger cycle takes an exclusive lock on `<ledger>.lock`, reloads
+the file and ignores a torn trailing fragment. Every store open replays the
+ledger so a restored snapshot cannot resurrect a deleted workflow. The ledger
+holds no business text. The physical mirror medium and its 30-day retention
+remain gate 2 evidence.
+
+`backup.create` seals a consistent `VACUUM INTO` snapshot and the ledger in a
+`PADBAK01` container with Argon2id-derived ChaCha20-Poly1305; the manifest
+records both SHA-256 digests and the ledger high-water sequence. `backup.restore`
+refuses a non-clean target, applies a supplied newer ledger or an explicitly
+acknowledged embedded ledger, then revokes snapshot sessions and expires pending
+approvals. `backup.prune` previews by default and removes only expired regular
+files named `YYYY-MM-DD.padbak`, always keeping the newest generation.
 
 ## DeletionTombstone (persisted, no foreign key)
 
@@ -232,10 +291,12 @@ key and survives the purge as content-free evidence.
   decisions, events, the workflow and its earlier command-log rows in the same
   transaction, and writes the tombstone plus the deletion command-log row with
   `event_id = NULL`. It writes no `project.deleted` event. The consumed
-  approval row survives as content-free evidence of the confirmation. A durable
-  local deletion ledger records the intent before the purge and is reapplied
-  when a restored snapshot opens; off-host ledger synchronization and the
-  backup purge are not part of this local profile.
+  approval row survives as content-free evidence of the confirmation. The
+  durable local deletion ledger records the intent before the purge, copies it
+  to the mandatory off-host mirror, fails closed without either, and is replayed
+  when a restored snapshot opens. Encrypted backup, clean-location restore and
+  the daily-generation prune are implemented; placing the mirror and backup
+  generations on a verified physical medium remains gate 2 evidence.
 - `approval.issue` is owner-only and revision-guarded: it loads the workflow,
   compares `expected_revision`, inserts the pending approval and appends
   `approval.issued` in one transaction, without changing workflow state. A
@@ -270,7 +331,9 @@ Both adapters keep a `schema_meta` table (`version`, `name`, `checksum`,
 transaction per entry. An existing database without `schema_meta` replays
 `0001_initial` (`CREATE TABLE IF NOT EXISTS`), `0002_event_attribution`
 (adds `trace_id` and `proposal_ref` to `workflow_event`), `0003_decision`
-(creates the decision table and its workflow index) and `0004_deletion_tombstone`
-(creates the content-free deletion tombstone) without losing rows. A
-checksum mismatch, a missing version or a schema newer than the build refuses
-to open.
+(creates the decision table and its workflow index), `0004_deletion_tombstone`
+(creates the content-free deletion tombstone), `0005_approval` (creates the
+single-use approval table and adds `approval_id` to `command_log`) and
+`0006_identity` (creates the singleton `principal` and `session` tables) without
+losing rows. A checksum mismatch, a missing version or a schema newer than the
+build refuses to open.

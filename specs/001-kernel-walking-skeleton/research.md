@@ -16,8 +16,11 @@
 ## Decision: Storage engine and transaction shape
 
 - **Decision**: SQLite via `rusqlite` (bundled), `BEGIN IMMEDIATE` for mutations,
-  WAL mode with `synchronous = FULL`, foreign keys enabled. Tables: `workflow`,
-  `workflow_event`, `command_log`.
+  WAL mode with `synchronous = FULL`, foreign keys enabled. The schema evolved
+  through ordered, checksummed migrations `0001`-`0006` covering workflow,
+  tasks, events, decisions, tombstones, approvals, command log, principal and
+  sessions. PostgreSQL is available as an optional adapter behind the same
+  contract; the CLI refuses it because it has no session store.
 - **Rationale**: The transaction/recovery protocol specifies exactly this shape:
   take the write lock up front, guard updates with `WHERE revision = ?`, and log
   commands for idempotent replay. Bundled SQLite removes a system dependency.
@@ -45,13 +48,33 @@
 - **Alternatives considered**: Hashing only the payload (rejected: drops actor
   and target from the identity of the request).
 
-## Decision: First adapter is a CLI
+## Decision: First adapter is a CLI; loopback web adapter added later
 
 - **Decision**: The initial adapter is a small CLI that reads a command JSON,
-  validates it, applies it and prints the result JSON. The loopback web adapter
-  is deferred to the next feature.
-- **Rationale**: It exercises the identical typed-command path, is trivially
-  scriptable in tests and CI, and keeps the walking skeleton thin. The
-  constitution does not require a specific adapter.
-- **Alternatives considered**: Building the web adapter now (rejected: more
-  surface than the skeleton needs, and orthogonal to the kernel proof).
+  validates it, applies it and prints the result JSON. Gate 4 later added the
+  loopback owner interface `pad-web` as a second adapter over the same
+  `ApplicationService::authenticated` path, with server-rendered HTML, no
+  framework or script, session-derived CSRF tokens and `Host`/`Origin` checks.
+- **Rationale**: The CLI is scriptable in tests and CI and keeps the command
+  proof thin. The web adapter was deferred until the local identity and session
+  model existed, then built without duplicating policy or storage.
+- **Alternatives considered**: Building the web adapter in the first skeleton
+  (rejected: more surface than the initial kernel proof needed).
+
+## Follow-on decisions (implemented after the first slice)
+
+- **Local identity**: one owner bootstrapped with a passphrase of at least 15
+  characters read from stdin, stored as an Argon2id PHC hash; opaque 256-bit
+  session tokens stored only as SHA-256 hashes with 12-hour expiry; passphrase
+  rotation revokes the owner's other sessions; recovery is offline and
+  owner-executed.
+- **Portable archive**: ZIP container with canonical manifest, workflow and
+  event records; bounded verification inspects bytes without trusting the
+  manifest; `archive.import` previews or applies into an empty instance and
+  rebinds ownership without importing sessions or approvals.
+- **Deletion ledger and backups**: append-only JSONL ledger with an exclusive
+  lock, mandatory off-host mirror and fail-closed deletion; encrypted
+  `PADBAK01` backup of the snapshot and ledger with clean-location restore and
+  previewed daily-generation pruning. The physical medium remains gate 2.
+- **Loopback owner interface**: `pad-web` uses the standard library HTTP parser
+  and server-rendered HTML, binds `127.0.0.1` only, and carries no policy.

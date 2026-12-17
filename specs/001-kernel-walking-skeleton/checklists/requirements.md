@@ -3,6 +3,9 @@
 **Purpose**: Validate specification completeness and quality before proceeding to planning
 **Created**: 2026-10-14
 **Feature**: [spec.md](../spec.md)
+**Note**: this checklist records the initial specification review before
+planning; later sections of the spec and its follow-on requirements record the
+implemented technical choices.
 
 ## Content Quality
 

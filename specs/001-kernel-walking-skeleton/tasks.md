@@ -30,13 +30,16 @@ listed before its implementation tasks. The delivered order was foundation →
 implementation → tests, so the checkboxes record what exists, not a red-green
 sequence.
 
-**Status**: Create, read, list, revision-guarded updates, project/task
-transitions (including evidence-guarded `project.complete`),
-`decision.record`, `project.export`, `approval.issue`, `project.delete`,
-`archive.create` and `archive.import` are implemented in the SQLite adapter.
-The PostgreSQL adapter implements the same operations except `project.delete`,
-which it refuses because it has no deletion ledger. Other schema operations
-remain unsupported.
+**Status**: All schema-defined operations are implemented in the SQLite
+adapter: project create/read/list/update and the full transition matrix
+(including evidence-guarded `project.complete`), tasks, `decision.record`,
+`project.export`, `approval.issue`, `project.delete`, `archive.create`,
+`archive.import`, plus the local identity/session commands, the deletion ledger
+with its mandatory off-host mirror, encrypted backup/restore/prune and the
+loopback `pad-web` interface. The PostgreSQL adapter implements the same
+command operations except `project.delete`, which it refuses because it has no
+deletion ledger; the CLI refuses PostgreSQL because it has no session store.
+The physical backup and ledger medium remains gate 2 evidence.
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -258,7 +261,7 @@ conflict; mutation on a stale revision → revision conflict.
 - [x] T098 Raise the owner and backup passphrase floors to 15 characters (NIST SP 800-63B-4 single-factor floor) and document the residual offline-attack and custody assumptions.
 - [x] T099 Document the local tamper model: the ledger is logically append-only but not cryptographically tamper-evident against a local write adversary.
 - [x] T100 Pin the deployed entry point with integration tests that run the real binary: a command without a session is refused before its file is read, and a foreign backend is refused because it has no session store.
-- [x] T101 Record the selected backup medium profile: a dedicated USB 3.2 Gen 2 SSD (500 GB–1 TB) encrypted with LUKS2, mounted on demand, with a 30-day generation layout; purchase, device verification and the off-host ledger mirror remain open.
+- [x] T101 Record the selected backup medium profile: a dedicated USB 3.2 Gen 2 SSD (500 GB–1 TB) encrypted with LUKS2, mounted on demand, with a 30-day generation layout; purchase, device verification and physical placement of the ledger mirror remain open. The mirror itself is implemented in T102.
 - [x] T102 Make the off-host ledger mirror mandatory for `project.delete`: `--ledger-mirror` or `PAD_LEDGER_MIRROR`, an atomic `fsync`ed mirror replace before any purge, a refusal when the mirror is missing, unwritable or records a foreign deletion, a store that will not open on a pending intent absent from the mirror, and a restore path that treats its supplied ledger as the protected evidence. Integration tests, mutation proofs and a CLI run cover each refusal.
 - [x] T103 Expire daily backup generations with `backup.prune --backup <dir> --keep-days <n>`: a preview unless `--apply`, only exact `YYYY-MM-DD.padbak` regular files, an inclusive window, no symlink or directory following, a refusal for a zero window or a non-directory, and the newest generation always kept. Five integration tests, mutation proofs and a CLI run cover the behaviour; the physical 30-day listing remains Gate 2 evidence.
 - [x] T104 Add `scripts/backup-rehearsal.py`: seed a synthetic storage-scale database, run the real binary for `backup.create` and `backup.restore`, measure wall time and peak RSS, verify counts and integrity, check the sealed file for plaintext, and emit a JSON report. A release-binary run at 5,000 workflows / 305,000 rows recorded 1.22 s create and 1.08 s restore; a 20-workflow version runs in CI. The physical-medium and largest-dataset run remains Gate 2.
@@ -449,7 +452,7 @@ workflow was deleted, and the restore with the newer ledger completed in
 old session was refused. This is a toy-size RTO observation; the physical
 medium and production-size restore remain deployment evidence.
 
-Current verification after T105-T107:
+Verification after T105-T107 (historical; superseded by the gate 4 snapshot below):
 
 | Check | Result |
 |---|---|
@@ -482,19 +485,20 @@ only one); `session.open` with the old passphrase was refused with
 - [x] T110 Add the mutation proof for the interface: host check, origin check, cookie flags, CSRF check, logout revocation, HTML escaping, baseline headers, duplicate form refusal, conflict status mapping, form command-id preservation, unauthenticated POST status, second-bootstrap refusal, confirmation id forwarding, completion-evidence forwarding, and task-operation forwarding each turn at least one test red (15 mutations).
 - [x] T111 Prove the interface against the real binary on an ephemeral loopback port: setup, wrong and correct login, cookie flags, project create with escaped markup, activate, task add and ready, decision, Markdown export, approval issue, confirmed deletion, two mirror lines, foreign Host 400, foreign Origin and missing CSRF 403, logout revocation, and no passphrase in server output.
 - [x] T112 Record the interface in the docs: SYSTEM_SPEC "Local web interface", IMPLEMENTATION_STATUS gate 4 closure and security posture, LIMITATIONS readiness rows, DEPLOYMENT run instructions, and quickstart section 16.
+- [x] T113 Clarify the `Origin` refusal: name the rejected value and the expected loopback listener, point an opaque `Origin: null` (embedded or sandboxed preview) at a normal browser tab, keep HTML escaping, and cover both cases with unit tests.
 
-Current verification after T108-T112:
+Current verification after T108-T113:
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo test --workspace` | 188 tests passed, 0 failed, 1 ignored (the PostgreSQL integration test, which CI runs against a disposable loopback database) |
+| `cargo test --workspace` | 189 tests passed, 0 failed, 1 ignored (the PostgreSQL integration test, which CI runs against a disposable loopback database) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | contract check | no drift; the interface adds no wire contract |
 
 Gate 4 acceptance: identity is the same opaque session model, CSRF is checked
 on every authenticated POST, pages are server-rendered HTML with no frontend
-framework or script, and the adapter holds no policy. The web crate has 22 unit
+framework or script, and the adapter holds no policy. The web crate has 23 unit
 tests and 6 integration tests over a real loopback socket (including one with
 no mirror proving 503 and no purge); the store additions have 2 tests. The 15
 mutations each turn at least one test red.

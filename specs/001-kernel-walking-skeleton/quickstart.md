@@ -453,7 +453,10 @@ cargo run -q -p pad-web -- --db "$db" --port 8787 \
   --ledger-mirror /media/backup/ledger/deletion-ledger.jsonl
 ```
 
-Open `http://127.0.0.1:8787/`. With no owner, the interface redirects to
+Open `http://127.0.0.1:8787/` in a normal browser tab, not an embedded or
+sandboxed preview: such a preview sends `Origin: null` and is refused by design
+with 403, and its opaque origin would not carry the `SameSite=Strict` session
+cookie. With no owner, the interface redirects to
 `/setup`; after the one-time setup it redirects to `/login`. The session cookie
 is `pad_session`, `HttpOnly; SameSite=Strict`; the forms carry a derived CSRF
 token and hidden command id. The pages cover projects (create, read, update,
