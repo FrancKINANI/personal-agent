@@ -11,7 +11,7 @@ mod ledger;
 pub mod postgres;
 pub mod sqlite;
 
-pub use identity::Session;
+pub use identity::{SESSION_LIFETIME_HOURS, Session, session_csrf_token};
 pub use ledger::DeletionLedger;
 pub use postgres::PostgresStore;
 pub use sqlite::{SqliteStore, default_ledger_path};

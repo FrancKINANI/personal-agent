@@ -5,6 +5,7 @@ members = [
     "crates/kernel",
     "crates/store",
     "crates/app",
+    "crates/web",
 ]
 
 [workspace.package]
@@ -16,3 +17,4 @@ publish = false
 pad-domain = { path = "crates/domain" }
 pad-kernel = { path = "crates/kernel" }
 pad-store = { path = "crates/store" }
+pad-web = { path = "crates/web" }

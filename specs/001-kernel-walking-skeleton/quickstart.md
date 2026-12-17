@@ -439,3 +439,28 @@ restore. The rows are inserted directly, so this measures storage, memory and
 RTO, not command semantics. The script chooses `target/release/pad-app` when it
 exists (`--app` or `PAD_APP` overrides). Its passphrase lives only in memory and
 the rehearsal backup is throwaway. CI runs a 20-workflow smoke version.
+
+## 16. Use the local owner interface
+
+`pad-web` serves the same kernel and session model over loopback HTTP. It binds
+`127.0.0.1` only and never takes a host argument. Pass the deletion mirror as
+well so the deletion page can work; without it, deletion fails closed with 503
+and leaves the project intact.
+
+```bash
+cargo run -q -p pad-web -- --db "$db" --port 8787 \
+  --ledger /tmp/deletion-ledger.jsonl \
+  --ledger-mirror /media/backup/ledger/deletion-ledger.jsonl
+```
+
+Open `http://127.0.0.1:8787/`. With no owner, the interface redirects to
+`/setup`; after the one-time setup it redirects to `/login`. The session cookie
+is `pad_session`, `HttpOnly; SameSite=Strict`; the forms carry a derived CSRF
+token and hidden command id. The pages cover projects (create, read, update,
+status transitions including completion evidence), tasks (add, update, ready,
+start, wait, complete, cancel), decisions, Markdown/JSON export, and deletion
+through a kernel-issued confirmation. Every action becomes a `KernelCommand`
+and is refused by the kernel when validation, revision, transition or approval
+rules do not allow it. A wrong passphrase is 401, a missing or stale form token
+or a foreign `Origin` is 403, a stale edit is 409, a schema refusal is 422, and
+storage or a missing mirror is 503. A foreign `Host` is 400.

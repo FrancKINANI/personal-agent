@@ -475,6 +475,38 @@ old and new passphrases and a live session printed `status: rotated`,
 only one); `session.open` with the old passphrase was refused with
 `unauthenticated`, and the new passphrase opened a session.
 
+## Phase 26: Owner-facing local web interface (Gate 4)
+
+- [x] T108 Add the `pad-web` crate (`crates/web`), a standard-library-only loopback adapter: bounded HTTP/1.1 request parsing and response writing, urlencoded form parsing that refuses duplicate fields, HTML escaping, server-rendered pages, and a foreground binary bound to `127.0.0.1` only (`--db`, `--port`, `--ledger`, `--ledger-mirror`; `PAD_LEDGER_MIRROR` fallback). The store exposes `has_owner`, `session_csrf_token`, and `SESSION_LIFETIME_HOURS`. The adapter carries no policy: it builds `KernelCommand` envelopes and calls `ApplicationService::authenticated`.
+- [x] T109 Implement the owner flows and security guards: one-time setup, login/logout, project list/create/detail/update, project transitions including completion evidence, task add/update/transitions, decisions, Markdown/JSON export, kernel-issued deletion approval and confirmed deletion. Every authenticated POST checks the CSRF token derived as `sha256("pad-csrf-v1\n" || session_token)`; the session cookie is `HttpOnly; SameSite=Strict`; a foreign `Host` is refused with 400 and a foreign `Origin` on POST with 403; baseline headers include a no-script CSP, `no-store`, `nosniff` and frame denial. Kernel errors map to distinct 401/403/404/409/422/503/500 pages. Hidden `command_id` gives idempotent replay; the hidden revision gives 409 on stale edits. Deletion fails closed with 503 when no mirror is configured.
+- [x] T110 Add the mutation proof for the interface: host check, origin check, cookie flags, CSRF check, logout revocation, HTML escaping, baseline headers, duplicate form refusal, conflict status mapping, form command-id preservation, unauthenticated POST status, second-bootstrap refusal, confirmation id forwarding, completion-evidence forwarding, and task-operation forwarding each turn at least one test red (15 mutations).
+- [x] T111 Prove the interface against the real binary on an ephemeral loopback port: setup, wrong and correct login, cookie flags, project create with escaped markup, activate, task add and ready, decision, Markdown export, approval issue, confirmed deletion, two mirror lines, foreign Host 400, foreign Origin and missing CSRF 403, logout revocation, and no passphrase in server output.
+- [x] T112 Record the interface in the docs: SYSTEM_SPEC "Local web interface", IMPLEMENTATION_STATUS gate 4 closure and security posture, LIMITATIONS readiness rows, DEPLOYMENT run instructions, and quickstart section 16.
+
+Current verification after T108-T112:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo test --workspace` | 188 tests passed, 0 failed, 1 ignored (the PostgreSQL integration test, which CI runs against a disposable loopback database) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| contract check | no drift; the interface adds no wire contract |
+
+Gate 4 acceptance: identity is the same opaque session model, CSRF is checked
+on every authenticated POST, pages are server-rendered HTML with no frontend
+framework or script, and the adapter holds no policy. The web crate has 22 unit
+tests and 6 integration tests over a real loopback socket (including one with
+no mirror proving 503 and no purge); the store additions have 2 tests. The 15
+mutations each turn at least one test red.
+
+Runtime proof: the real `pad-web` binary served an ephemeral loopback port;
+setup, a refused wrong passphrase, login with `HttpOnly; SameSite=Strict`,
+project create (markup escaped in the page), activate, task add and ready,
+decision, Markdown export, deletion approval and confirmed deletion all
+succeeded, the mirror held the two ledger records, foreign `Host` returned 400,
+foreign `Origin` and missing CSRF returned 403, logout revoked the cookie, and
+the server output never contained the passphrase.
+
 ## Dependencies & Execution Order
 
 - Setup (Phase 1) → Foundational (Phase 2) → User Stories.

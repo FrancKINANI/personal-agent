@@ -115,6 +115,21 @@ fn token_digest(token: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(token.as_bytes()))
 }
 
+/// The CSRF token a browser form must echo for this session.
+///
+/// It is derived from the opaque session token instead of stored: the session
+/// token is 256-bit random, lives only in an `HttpOnly` cookie, and never
+/// appears in HTML, so anyone able to compute this value already holds the
+/// session. Deriving it keeps the database free of a second per-session secret
+/// and makes revocation cover it automatically. The prefix separates it from
+/// any other digest in the system.
+pub fn session_csrf_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pad-csrf-v1\n");
+    hasher.update(token.as_bytes());
+    format!("csrf_{:x}", hasher.finalize())
+}
+
 fn refused(reason: impl Into<String>) -> KernelError {
     KernelError::Unauthenticated(reason.into())
 }
@@ -199,6 +214,18 @@ impl SqliteStore {
             principal_id,
             expires_at,
         })
+    }
+
+    /// Whether the single owner has been bootstrapped.
+    ///
+    /// The web adapter uses this only to route between the setup and login
+    /// pages; it is not an authorization decision.
+    pub fn has_owner(&self) -> Result<bool, KernelError> {
+        self.lock()?
+            .query_row("SELECT EXISTS(SELECT 1 FROM principal)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(storage)
     }
 
     /// Replace the owner passphrase after re-proving the old one.
@@ -422,6 +449,25 @@ mod tests {
             }
             other => panic!("expected a revoked-session refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_csrf_token_is_derived_per_session_and_never_the_bearer_value() {
+        let one = session_csrf_token("sess_one");
+        let two = session_csrf_token("sess_two");
+        assert_ne!(one, two, "two sessions must not share a CSRF token");
+        assert_eq!(one, session_csrf_token("sess_one"), "derivation is stable");
+        assert!(one.starts_with("csrf_"), "{one}");
+        assert!(!one.contains("sess_one"), "the bearer value must not leak");
+        assert_eq!(one.len(), 5 + 64);
+    }
+
+    #[test]
+    fn has_owner_tracks_the_single_bootstrap() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        assert!(!store.has_owner().expect("read"));
+        store.bootstrap_owner(PASS).expect("bootstrap");
+        assert!(store.has_owner().expect("read"));
     }
 
     #[test]

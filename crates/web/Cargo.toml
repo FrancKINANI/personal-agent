@@ -1,0 +1,14 @@
+[package]
+name = "pad-web"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pad-domain.workspace = true
+pad-kernel.workspace = true
+pad-store.workspace = true
+serde_json = "1.0.154"
+
+[dev-dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
