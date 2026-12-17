@@ -175,9 +175,13 @@ state.
 
 Submit `task.add` with the current workflow revision, a title, priority,
 `dependency_ids` and optional description/due date. Provenance references go in
-the envelope's `source_refs`. The command returns the created task in
-`proposed` state; `project.get` includes persisted tasks in the workflow state.
-Dependencies and source references must belong to the same workflow.
+the envelope's `source_refs` and must be retained **event** identifiers in the
+same workflow; a task identifier there is refused as `dependency_unavailable`.
+The command returns the created task in `proposed` state; `project.get` includes
+persisted tasks in the workflow state. Dependencies must also belong to the same
+workflow. `decision.record` accepts retained event or task identifiers in
+`source_refs`; either way `source_refs` names identifiers inside the workflow,
+not external conversation messages or URLs.
 
 Use `task.ready` to move a proposed task to ready, `task.start` to begin it,
 `task.wait` to pause it, then `task.ready` or `task.start` to resume. Use

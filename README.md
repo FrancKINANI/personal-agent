@@ -35,6 +35,10 @@ section 16 starts the loopback owner interface (`pad-web`).
 Current implementation status, the evidence behind each slice and the ordered
 next gates are recorded in the documentation repository's
 [`IMPLEMENTATION_STATUS.md`](../personal-agent-architecture/docs/architecture/IMPLEMENTATION_STATUS.md).
+The proposed first small-scale use — one project, conversation capture into
+tasks and decisions, then delayed resumption — is in the
+[`pilot trial protocol`](../personal-agent-architecture/docs/architecture/PILOT_TRIAL_PROTOCOL.md);
+it runs only after gate 2 closes and is not yet evidence of usefulness.
 
 ## Keeping the contracts in step
 
